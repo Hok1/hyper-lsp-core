@@ -282,6 +282,42 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Atomically remove idle saved inputs without sending a deletion to SQLite.
+    /// Pass the session revision captured before processing this batch. A stale,
+    /// busy, missing or unauthorized member prevents the whole release.
+    ///
+    /// Returns removed UTF-8 source bytes, not proof of a durable cache hit.
+    /// Drop external source leases only after success. Reconfirm sources with
+    /// Saved before reuse. Without SQLite the next read must extract again.
+    pub fn release_saved(
+        &self,
+        session: &Session,
+        expected_revision: u64,
+        uris: &[&str],
+        cancel: &Cancellation,
+    ) -> Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        if !Arc::ptr_eq(&self.state, &session.rt.state) || !session.active(&state) {
+            return Err(Error::Denied);
+        }
+        if cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if state.sessions[&session.id].revision != expected_revision {
+            return Err(Error::Stale);
+        }
+        if uris.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self.host.release_saved(uris, cancel)?;
+        for uri in uris {
+            state.forget(uri, None);
+        }
+        state.advance_all();
+        self.ready.notify_all();
+        Ok(bytes)
+    }
+
     /// Only the authorized owner feeds confirmed base snapshots and editor changes.
     pub fn apply(&self, changes: &[Change]) -> Result<()> {
         let mut state = self.state.lock().unwrap();
@@ -317,7 +353,11 @@ impl Runtime {
                         .filter(|u| _base.contains_key(*u))
                         .map(String::as_str),
                 );
-                let outcome = store.forget_files(&removed);
+                let inventory = changes.iter().rev().find_map(|change| match change {
+                    Change::Rescan { files } => Some(files),
+                    _ => None,
+                });
+                let outcome = store.forget_files(&removed, inventory);
                 removed.truncate(explicit);
                 outcome
             });

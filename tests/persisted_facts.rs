@@ -638,3 +638,37 @@ fn release_saved_batches_reuse_sqlite_in_one_runtime_and_after_restart() {
     assert_eq!(read(&s, &spec, Y).unwrap(), "p/debug/1:beta");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn released_rows_still_obey_deletion_rescan_invalidation_and_revocation() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("p");
+    install(&rt, p.clone(), &calls);
+    let s = rt.session("a").unwrap();
+    let c = Cancellation::default();
+    let query_then_release = || {
+        rt.apply(&[save(X, "alpha file")]).unwrap();
+        read(&s, &p, X).unwrap();
+        rt.release_saved(&s, s.revision(), &[X], &c).unwrap();
+    };
+    query_then_release();
+    rt.apply(&[Change::Deleted { uri: X.into() }]).unwrap();
+    query_then_release();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    rt.apply(&[Change::Rescan {
+        files: Default::default(),
+    }])
+    .unwrap();
+    query_then_release();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    rt.invalidate(&p, &[X]).unwrap();
+    query_then_release();
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    rt.try_revoke().unwrap();
+    assert!(matches!(
+        Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(2_000_000)), &dir.0, DISK),
+        Err(Error::Denied)
+    ));
+}

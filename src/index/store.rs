@@ -217,8 +217,12 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub(crate) fn forget_files(&mut self, uris: &[&str]) -> Result<()> {
-        if uris.is_empty() {
+    pub(crate) fn forget_files(
+        &mut self,
+        uris: &[&str],
+        inventory: Option<&std::collections::BTreeMap<String, std::sync::Arc<str>>>,
+    ) -> Result<()> {
+        if uris.is_empty() && inventory.is_none() {
             return Ok(());
         }
         let tx = self.index.0.transaction()?;
@@ -226,6 +230,29 @@ impl Store {
             let mut stmt = tx.prepare("DELETE FROM shared_facts_v1 WHERE uri=?1")?;
             for uri in uris {
                 stmt.execute([uri])?;
+            }
+            // Only an explicit full Rescan authorizes pruning nonresident rows.
+            // Never enumerate the database on ordinary Saved or release_saved.
+            if let Some(files) = inventory {
+                let mut page = tx.prepare(
+                    "SELECT DISTINCT uri FROM shared_facts_v1
+                    WHERE uri>?1 ORDER BY uri LIMIT 128",
+                )?;
+                let mut after = String::new();
+                loop {
+                    let rows = page
+                        .query_map([&after], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for uri in rows {
+                        if !files.contains_key(&uri) {
+                            stmt.execute([&uri])?;
+                        }
+                        after = uri;
+                    }
+                }
             }
         }
         tx.commit()?;

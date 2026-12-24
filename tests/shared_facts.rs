@@ -835,3 +835,138 @@ fn one_budget_can_reclaim_idle_facts_across_worktrees_but_never_pinned_readers()
     drop(right);
     assert_eq!(budget.in_use(), 0);
 }
+
+#[test]
+fn release_saved_checks_authority_revision_cancellation_and_all_readers_atomically() {
+    const OTHER: &str = "file:///fixture/b";
+    let budget = Arc::new(Budget::new(8192));
+    let rt = runtime(budget.clone());
+    let other = Runtime::new("W1/tree2/grant1", "file:///fixture/", budget.clone()).unwrap();
+    other.apply(&[saved("other")]).unwrap();
+    let foreign = other.session("a").unwrap();
+    let a = rt.session("a").unwrap();
+    let b = rt.session("b").unwrap();
+    let c = Cancellation::default();
+    let batch = [FILE, OTHER];
+    let rev = a.revision();
+    rt.apply(&[Change::Saved {
+        uri: OTHER.into(),
+        text: "beta".into(),
+    }])
+    .unwrap();
+    assert_eq!(rt.release_saved(&a, rev, &batch, &c), Err(Error::Stale));
+    let rev = a.revision();
+    assert_eq!(
+        rt.release_saved(&foreign, rev, &batch, &c),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        rt.release_saved(&a, rev, &[FILE, "file:///outside/x"], &c),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        rt.release_saved(&a, rev, &[FILE, FILE], &c),
+        Err(Error::Invalid)
+    );
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert_eq!(
+        rt.release_saved(&a, rev, &batch, &cancelled),
+        Err(Error::Cancelled)
+    );
+    let held = b.read("b", OTHER).unwrap();
+    assert_eq!(rt.release_saved(&a, rev, &batch, &c), Err(Error::Conflict));
+    assert_eq!(held.text.as_ref(), "beta");
+    drop(held);
+    rt.apply(&[Change::Edit {
+        session: "b".into(),
+        document: Document {
+            uri: OTHER.into(),
+            version: 2,
+        },
+        text: "private".into(),
+    }])
+    .unwrap();
+    assert_eq!(rt.release_saved(&a, rev, &batch, &c), Err(Error::Conflict));
+    assert_eq!(a.list(), batch);
+    assert_eq!(a.revision(), rev);
+    assert_eq!(rt.release_saved(&a, rev, &[FILE], &c), Ok(4));
+    assert_eq!(b.read("b", OTHER).unwrap().text.as_ref(), "private");
+    assert_eq!(foreign.read("a", FILE).unwrap().text.as_ref(), "other");
+    rt.apply(&[Change::Close {
+        session: "b".into(),
+        uri: OTHER.into(),
+    }])
+    .unwrap();
+    assert_eq!(rt.release_saved(&a, a.revision(), &[OTHER], &c), Ok(4));
+    assert!(a.list().is_empty());
+    rt.revoke();
+    assert_eq!(rt.release_saved(&a, rev, &batch, &c), Err(Error::Denied));
+}
+
+#[test]
+fn memory_release_drops_idle_leases_and_requires_reanalysis_after_readmission() {
+    let budget = Arc::new(Budget::new(4096));
+    let reservation = budget.reserve(4).unwrap();
+    let rt = runtime(budget.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    rt.install(key("p"), 512, move |_, _, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![1])
+    })
+    .unwrap();
+    let s = rt.session("a").unwrap();
+    let old = s.view(&key("p"), FILE).unwrap();
+    read(&s, &old).unwrap();
+    let before = s.revision();
+    assert!(budget.in_use() > 4);
+    assert_eq!(
+        rt.release_saved(&s, before, &[FILE], &Cancellation::default()),
+        Ok(4)
+    );
+    assert_eq!(budget.in_use(), 4);
+    drop(reservation);
+    assert_eq!(budget.in_use(), 0);
+    assert!(matches!(s.view(&key("p"), FILE), Err(Error::Missing)));
+    rt.apply(&[saved("base")]).unwrap();
+    assert_eq!(read(&s, &old), Err(Error::Stale));
+    assert_eq!(
+        rt.release_saved(&s, before, &[FILE], &Cancellation::default()),
+        Err(Error::Stale)
+    );
+    read(&s, &s.view(&key("p"), FILE).unwrap()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn delayed_batch_release_cannot_evict_a_busy_or_newer_source() {
+    use std::sync::Barrier;
+    let rt = runtime(Arc::new(Budget::new(4096)));
+    let gate = Arc::new(Barrier::new(2));
+    let peer = gate.clone();
+    rt.install(key("p"), 512, move |_, _, _| {
+        peer.wait();
+        peer.wait();
+        Ok(vec![1])
+    })
+    .unwrap();
+    let reader = rt.session("reader").unwrap();
+    let writer = rt.session("writer").unwrap();
+    let c = Cancellation::default();
+    let rev = writer.revision();
+    let old = reader.view(&key("p"), FILE).unwrap();
+    std::thread::scope(|group| {
+        let job = group.spawn(|| read(&reader, &old));
+        gate.wait();
+        let busy = rt.release_saved(&writer, rev, &[FILE], &c);
+        let changed = rt.apply(&[saved("new")]);
+        let stale = rt.release_saved(&writer, rev, &[FILE], &c);
+        gate.wait();
+        assert_eq!(busy, Err(Error::Conflict));
+        changed.unwrap();
+        assert_eq!(stale, Err(Error::Stale));
+        assert_eq!(job.join().unwrap(), Err(Error::Stale));
+    });
+    assert_eq!(reader.read("reader", FILE).unwrap().text.as_ref(), "new");
+}

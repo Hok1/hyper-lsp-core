@@ -241,6 +241,43 @@ impl MemoryHost {
         }
         visible
     }
+    // Only called with the shared runtime's writer lock held. No backing
+    // Index on this MemoryHost: the runtime owns the durable store separately.
+    pub(crate) fn release_saved(&self, uris: &[&str], cancel: &Cancellation) -> Result<usize> {
+        let mut state = self.state.write().unwrap();
+        let mut batch = std::collections::BTreeSet::new();
+        let mut bytes = 0usize;
+        for &uri in uris {
+            if cancel.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.check(uri)?;
+            if !batch.insert(uri) {
+                return Err(Error::Invalid);
+            }
+            let text = state.base.get_mut(uri).ok_or(Error::Missing)?;
+            // Exclusive Arc ownership rules out both in-flight analysis and
+            // snapshots retained by another session or the input producer.
+            let text = Arc::get_mut(text).ok_or(Error::Conflict)?;
+            bytes = bytes.checked_add(text.len()).ok_or(Error::BudgetExceeded)?;
+        }
+        if state
+            .overlays
+            .keys()
+            .any(|(_, uri)| batch.contains(uri.as_str()))
+        {
+            return Err(Error::Conflict);
+        }
+        if cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        state.revision = state.revision.checked_add(1).ok_or(Error::Invalid)?;
+        for uri in batch {
+            state.base.remove(uri);
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn has_overlay(&self, session: &str, uri: &str) -> bool {
         self.state
             .read()

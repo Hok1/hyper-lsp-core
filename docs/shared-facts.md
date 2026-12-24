@@ -84,3 +84,24 @@ cargo test --locked --offline -j1 --no-default-features --test shared_facts -- -
 先选 Java 单文件声明提取，让 documentSymbol 与 Hosted structure 共享声明名、完整范围、选择范围及签名的同一份编码，保留原有类型解析和重载判断。Web 可先接独立脚本或组件的局部声明，跨文件别名和 HTTP 绑定继续由 Web 负责。Rust 先接单文件语法声明，保留 crate、mod、cfg 和宏上下文。不要仅凭文件事实升级为 exact。
 
 各仓在真实 Provider 提取点计数，对照原入口跑两个会话、编辑关闭、保存改名、依赖与配置变化、错误和竞争样本。报告解析次数、正确直达分母、错跳、候选、Partial、延迟和 Windows 内存，禁止以降低召回达成零错跳。阶段二再验证版本化 SQLite 与重启零重分析。
+
+## 分批释放已保存源码（候选）
+
+v0.1.2 的 Close 仅关闭编辑覆盖，Deleted 表示真实删除，Rescan 表示完整清单。分批加载请用 Saved，保留同一个授权 Runtime。宿主提交并丢弃输入 Change 和源码 Arc 后，在分析前记录会话代次。
+
+```rust
+let revision = session.revision();
+// 完成本批 facts 查询，消费结果，释放文本快照和分析中的引用。
+let bytes = runtime.release_saved(&session, revision, &uris, &cancel)?;
+```
+
+uris 为 &[&str]。成功后宿主才可释放对应源码预留。返回值为移除的 UTF-8 字节，不能推断 RSS 或持久化成功。外部持有的 facts 租约随最后一个引用释放。其他会话的覆盖或持有文本会使整批 Conflict，取消、错授权、过期或缺失均不部分释放。冲突时保留占用项，过期时重新核实输入。成功释放使所有会话旧视图和分页失效。
+
+释放后 list 仅包含仍驻留的文件和本会话覆盖。宿主保留授权清单，再次读取前重新确认实际内容并提交 Saved。SQLite 合法命中可免提取，用 cache_stats 核实。纯内存或未写入时需要重新分析。语言提供方需先消费每批结果，避免保留文本或把末批 list 当成完整工程。跨批语义缺上下文时保持 Partial。完整 Rescan 才可按清单清除不再存在的磁盘行，真实删除仍发送 Deleted。非驻留文件改名用旧 URI 的 Deleted 和新 URI 的 Saved。
+
+Windows x64 定向复验
+
+```powershell
+cargo test --locked --no-default-features -j1 --test shared_facts
+cargo test --locked --all-features -j1 --test shared_facts --test persisted_facts
+```

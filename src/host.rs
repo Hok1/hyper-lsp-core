@@ -92,11 +92,19 @@ impl Budget {
         }
     }
     pub fn reserve(&self, bytes: usize) -> Result<Lease> {
-        self.available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-                left.checked_sub(bytes)
-            })
-            .map_err(|_| Error::BudgetExceeded)?;
+        let mut left = self.available.load(Ordering::Acquire);
+        loop {
+            let next = left.checked_sub(bytes).ok_or(Error::BudgetExceeded)?;
+            match self.available.compare_exchange_weak(
+                left,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => left = actual,
+            }
+        }
         Ok(Lease {
             budget: self.available.clone(),
             bytes,

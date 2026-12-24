@@ -445,7 +445,7 @@ impl HostServices for Session {
         if !self.active(&state) {
             vec![]
         } else {
-            self.rt.host.list()
+            self.rt.host.list_for_session(&self.id)
         }
     }
     fn subscribe(&self) -> Result<std::sync::mpsc::Receiver<crate::Applied>> {

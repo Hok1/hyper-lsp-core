@@ -692,3 +692,110 @@ fn provider_changes_preserve_sibling_facts_until_the_file_is_deleted() {
     }
     assert_eq!(q_calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn session_inventory_discovers_only_visible_drafts_and_tracks_their_lifecycle() {
+    const X: &str = "file:///fixture/x.java";
+    let rt = runtime(Arc::new(Budget::new(4096)));
+    rt.install(key("p"), 512, |_, text, _| Ok(text.as_bytes().to_vec()))
+        .unwrap();
+    let s1 = rt.session("S1").unwrap();
+    let s2 = rt.session("S2").unwrap();
+    let s3 = rt.session("S3").unwrap();
+    let (h1, h2, h3) = (s1.handle(), s2.handle(), s3.handle());
+    let draft = |id: &str, version, text: &str| Change::Edit {
+        session: id.into(),
+        document: Document {
+            uri: X.into(),
+            version,
+        },
+        text: text.into(),
+    };
+    let close = |id: &str| Change::Close {
+        session: id.into(),
+        uri: X.into(),
+    };
+    // Discover files exclusively through the consumer handle, with no URI hints.
+    let query = |s: &Session, h: &Handle| {
+        h.list()
+            .into_iter()
+            .map(|uri| {
+                let ticket = s.view(&key("p"), &uri).unwrap();
+                String::from_utf8(read(s, &ticket).unwrap()).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    rt.apply(&[draft("S1", 2, "one")]).unwrap();
+    assert_eq!(h1.list(), [FILE, X]);
+    assert_eq!(query(&s1, &h1), ["base", "one"]);
+    assert_eq!(h2.list(), [FILE]);
+    assert_eq!(h3.list(), [FILE]);
+    assert!(matches!(h2.read("S2", X), Err(Error::Missing)));
+    let first = s1.view(&key("p"), X).unwrap();
+    rt.apply(&[draft("S2", 2, "two")]).unwrap();
+    assert_eq!(query(&s1, &h1), ["base", "one"]);
+    assert_eq!(query(&s2, &h2), ["base", "two"]);
+    assert_eq!(rt.apply(&[draft("S2", 1, "stale")]), Err(Error::Stale));
+    rt.apply(&[close("S1")]).unwrap();
+    assert_eq!(h1.list(), [FILE]);
+    assert_eq!(read(&s1, &first), Err(Error::Stale));
+    assert_eq!(query(&s2, &h2), ["base", "two"]);
+    assert_eq!(h3.list(), [FILE]);
+    rt.apply(&[Change::Saved {
+        uri: X.into(),
+        text: "disk".into(),
+    }])
+    .unwrap();
+    for h in [&h1, &h2, &h3] {
+        assert_eq!(h.list(), [FILE, X]);
+    }
+    assert_eq!(query(&s1, &h1), ["base", "disk"]);
+    assert_eq!(query(&s2, &h2), ["base", "two"]);
+    assert_eq!(query(&s3, &h3), ["base", "disk"]);
+    let disk = s3.view(&key("p"), X).unwrap();
+    rt.apply(&[Change::Deleted { uri: X.into() }]).unwrap();
+    assert_eq!(read(&s3, &disk), Err(Error::Stale));
+    assert_eq!(h1.list(), [FILE]);
+    assert_eq!(h3.list(), [FILE]);
+    assert_eq!(query(&s2, &h2), ["base", "two"]);
+    rt.apply(&[close("S2")]).unwrap();
+    assert_eq!(h2.list(), [FILE]);
+    rt.apply(&[draft("S1", 3, "secret")]).unwrap();
+    rt.revoke();
+    assert_eq!(rt.apply(&[draft("S1", 2, "old")]), Err(Error::Denied));
+    for h in [&h1, &h2, &h3] {
+        assert!(h.list().is_empty());
+    }
+}
+
+#[test]
+fn legacy_host_inventory_stays_base_only_and_stale_batches_add_no_private_uris() {
+    let legacy = MemoryHost::new("file:///fixture/", 4096, 0, Default::default());
+    legacy.apply(&[edit("private", 2)]).unwrap();
+    assert!(legacy.list().is_empty());
+    assert_eq!(&*legacy.read("a", FILE).unwrap().text, "private");
+
+    let rt = runtime(Arc::new(Budget::new(4096)));
+    let h = rt.session("a").unwrap().handle();
+    rt.apply(&[edit("latest", 3)]).unwrap();
+    let before = h.revision();
+    let extra = Change::Edit {
+        session: "a".into(),
+        document: Document {
+            uri: "file:///fixture/0.java".into(),
+            version: 1,
+        },
+        text: "extra".into(),
+    };
+    assert_eq!(
+        rt.apply(&[extra.clone(), edit("old", 2)]),
+        Err(Error::Stale)
+    );
+    assert_eq!(h.revision(), before);
+    assert_eq!(h.list(), [FILE]);
+    rt.apply(&[extra]).unwrap();
+    assert_eq!(h.list(), ["file:///fixture/0.java", FILE]);
+    h.release(Some("a"));
+    assert!(h.list().is_empty());
+    assert_eq!(rt.session("a").unwrap().handle().list(), [FILE]);
+}

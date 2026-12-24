@@ -41,7 +41,20 @@ fn file_facts() -> Result<()> {
 }
 ~~~
 
-## 验收回执
+## 从 7507a5b 迁移会话清单
+
+语言适配器直接调用当前会话的 session.handle().list()。返回已授权基础 URI 和该会话独有的新草稿 URI，按 URI 排序去重。无需额外传入私有 URI。旧 MemoryHost::list() 仍只列基础文件。禁止把会话清单跨会话复用，或当作磁盘清单回写 Rescan。
+
+对返回的每个 URI 用同一个 Session 的 view 和 facts 查询。清单在一次读锁内形成，跨调用不冻结快照。交付前复核会话 revision。连接释放或撤权后 list 返回空，不能据此声称查询完整无结果。保存将基础 URI 暴露给同域会话，各自未关闭的覆盖仍优先。删除基础文件不删除编辑中的草稿，最后关闭后该会话也不再列出它。活动覆盖拒绝版本倒退，Close 结束本次编辑生命周期，宿主仍需按序交付事件。
+
+Windows 离线复核中，旧候选在 session_inventory_discovers_only_visible_drafts_and_tracks_their_lifecycle 首次枚举时漏掉 x.java。修复后全功能定向 51 项通过（共享 20、H1 8、host 7、Hosted 9、进程 7），无默认功能共享 20 项通过。格式及定向 Clippy 通过。本次未跑其他仓真实 Provider。
+
+~~~powershell
+cargo test --offline --locked -j1 --all-features --test shared_facts --test h1 --test host --test hosted --test process -- --test-threads=1
+cargo test --offline --locked -j1 --no-default-features --test shared_facts -- --test-threads=1
+~~~
+
+## 7507a5b 验收回执
 
 Windows x64，Cargo 1.97.1，既有缓存，串行离线。以下命令实际通过。全功能目标共 73 项，含共享事实 18 项；无默认功能复跑相同 18 项。Windows 链接器对 runtime 输出建库提示，测试退出码为 0。
 

@@ -215,6 +215,30 @@ impl MemoryHost {
         self.dependencies = grants;
         self
     }
+    /// Shared sessions also see their own unsaved files. Keep the legacy
+    /// HostServices inventory base-only and take one snapshot of both maps.
+    pub(crate) fn list_for_session(&self, session: &str) -> Vec<String> {
+        let state = self.state.read().unwrap();
+        let mut visible: Vec<_> = state
+            .base
+            .keys()
+            .filter(|uri| self.check(uri).is_ok())
+            .cloned()
+            .collect();
+        let base_len = visible.len();
+        for ((owner, uri), _) in state.overlays.range((session.to_owned(), String::new())..) {
+            if owner != session {
+                break;
+            }
+            if !state.base.contains_key(uri) && self.check(uri).is_ok() {
+                visible.push(uri.clone());
+            }
+        }
+        if visible.len() != base_len {
+            visible.sort_unstable();
+        }
+        visible
+    }
     pub(crate) fn has_overlay(&self, session: &str, uri: &str) -> bool {
         self.state
             .read()

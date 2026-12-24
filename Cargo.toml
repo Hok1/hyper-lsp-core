@@ -17,3 +17,13 @@ default=[]
 sqlite=["dep:rusqlite"]
 parser=["dep:tree-sitter"]
 cli=[]
+
+[dev-dependencies]
+tree-sitter-json = "0.24"
+[[bin]]
+name="hyper-lsp-core"
+path="src/main.rs"
+required-features=["cli"]
+[[example]]
+name="measure"
+required-features=["sqlite"]

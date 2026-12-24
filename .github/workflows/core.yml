@@ -1,0 +1,27 @@
+name: Core
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        flags: [--no-default-features, --all-features]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: cargo fetch --locked
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --offline --locked --workspace --all-targets ${{ matrix.flags }} -- -D warnings
+      - run: cargo test --offline --locked --workspace ${{ matrix.flags }}
+      - run: cargo build --offline --locked --release ${{ matrix.flags }}
+      - if: matrix.flags == '--all-features'
+        shell: bash
+        run: cargo run --offline --locked --release --all-features --example measure > report.jsonl
+      - if: matrix.flags == '--all-features'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.os }}
+          path: report.jsonl

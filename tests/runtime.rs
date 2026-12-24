@@ -1,0 +1,59 @@
+use hyper_lsp_core::scheduler::*;
+#[test]
+fn bounded_priority_queue_coalesces_large_rescan() {
+    let mut q = Queue::new(128);
+    for i in 0..100000 {
+        let _ = q.push(i, Priority::Background);
+    }
+    assert!(q.needs_rescan());
+    let (_, token) = q.start().unwrap();
+    q.push(42, Priority::Visible).unwrap();
+    q.push(42, Priority::Jump).unwrap();
+    assert!(token.cancelled());
+    assert_eq!(q.start().unwrap().0, 42);
+    let mut count = 0;
+    while let Some((id, _)) = q.start() {
+        assert_ne!(id, 42);
+        count += 1;
+    }
+    assert_eq!(count, 126);
+}
+#[cfg(feature = "parser")]
+#[test]
+fn malformed_syntax_is_partial_and_over_budget_is_rejected() {
+    use hyper_lsp_core::*;
+    let lang = tree_sitter_json::LANGUAGE.into();
+    let c = Cancellation::default();
+    let parse = |max| {
+        parser::parse(
+            &lang,
+            "[1,",
+            max,
+            std::time::Duration::from_secs(1),
+            &c,
+            |node| node.kind().to_owned(),
+        )
+    };
+    assert_eq!(parse(2), Err(Error::BudgetExceeded));
+    assert_eq!(parse(3), Ok(("document".into(), false)));
+    c.cancel();
+    assert_eq!(parse(3), Err(Error::Cancelled));
+}
+#[test]
+fn repeated_events_flush_after_quiet_period_or_hard_deadline() {
+    use std::time::Duration;
+    let ms = Duration::from_millis;
+    let mut batch = Events::new(2);
+    batch.notify(ms(0), "a");
+    batch.notify(ms(250), "a");
+    assert_eq!(batch.flush(ms(549)), None);
+    assert_eq!(batch.flush(ms(550)), Some(Batch::Paths(vec!["a"])));
+    for i in 0..=10 {
+        batch.notify(ms(1000 + i * 100), "b")
+    }
+    assert_eq!(batch.flush(ms(2000)), Some(Batch::Paths(vec!["b"])));
+    for key in ["1", "2", "3"] {
+        batch.notify(ms(3000), key)
+    }
+    assert_eq!(batch.flush(ms(3300)), Some(Batch::Rescan));
+}

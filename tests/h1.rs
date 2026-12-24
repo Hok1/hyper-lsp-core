@@ -126,3 +126,52 @@ fn route_facts_preserve_paths_and_scope() {
         assert_eq!(routes[0].compatible(&call), case[1] == "match");
     }
 }
+#[test]
+fn reject_late_pages_after_same_version_reopen() {
+    let (p, h) = conformance::fixture_host();
+    let r = request();
+    let c = Cancellation::default();
+    let guard = Delivery::begin(&h, &r, &c);
+    let page = collect(&p, &h, &r, &c);
+    p.apply(
+        &h,
+        &[Change::Edit {
+            session: "S1".into(),
+            document: r.document.clone().unwrap(),
+            text: "new text".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(guard.finish(page).status, Status::Stale);
+    let guard = Delivery::begin(&h, &r, &c);
+    let page = r.page(Status::Ok, p.targets.clone());
+    c.cancel();
+    assert_eq!(guard.finish(page).status, Status::Cancelled);
+}
+#[test]
+fn reusable_suite_checks_empty_partial_and_budget() {
+    let (p, h) = conformance::fixture_host();
+    conformance::check_definition(&p, &h).unwrap();
+    let r = request();
+    let lease = h.reserve(1024).unwrap();
+    assert_eq!(
+        collect(&p, &h, &r, &Cancellation::default()).status,
+        Status::BudgetExceeded
+    );
+    drop(lease);
+    p.apply(
+        &h,
+        &[Change::Edit {
+            session: "S1".into(),
+            document: Document {
+                uri: p.targets[0].uri.clone(),
+                version: 2,
+            },
+            text: "changed".into(),
+        }],
+    )
+    .unwrap();
+    let page = collect(&p, &h, &r, &Cancellation::default());
+    assert_eq!(page.status, Status::Partial);
+    assert!(!page.complete && page.reason.is_some() && page.items.is_empty());
+}

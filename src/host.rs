@@ -148,11 +148,18 @@ struct State {
     overlays: BTreeMap<(String, String), (i64, Arc<str>)>,
 }
 pub struct MemoryHost {
+    dependencies: BTreeMap<String, Arc<str>>,
     budget: Budget,
     root: String,
     state: RwLock<State>,
 }
 impl MemoryHost {
+    /// Inject only trusted, explicitly authorized external snapshots.
+    pub fn with_dependencies(mut self, mut grants: BTreeMap<String, Arc<str>>) -> Self {
+        grants.retain(|key, _| !key.starts_with(&self.root));
+        self.dependencies = grants;
+        self
+    }
     fn check(&self, uri: &str) -> Result<()> {
         let path = uri.strip_prefix(&self.root).ok_or(Error::Denied)?;
         let lower = path.to_ascii_lowercase();
@@ -170,6 +177,7 @@ impl MemoryHost {
     }
     pub fn new(root: &str, bytes: usize, revision: u64, base: BTreeMap<String, Arc<str>>) -> Self {
         Self {
+            dependencies: Default::default(),
             budget: Budget::new(bytes),
             root: root.into(),
             state: RwLock::new(State {
@@ -181,6 +189,9 @@ impl MemoryHost {
     }
 }
 impl HostServices for MemoryHost {
+    fn read_dependency(&self, uri: &str) -> Result<Arc<str>> {
+        self.dependencies.get(uri).cloned().ok_or(Error::Denied)
+    }
     fn reserve(&self, bytes: usize) -> Result<Lease> {
         self.budget.reserve(bytes)
     }

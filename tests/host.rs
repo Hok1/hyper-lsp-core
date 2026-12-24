@@ -91,3 +91,42 @@ fn leases_are_shared_and_reclaimed() {
     assert!(h.read_dependency("file:///sdk/other").is_err());
     assert!(h.submit(7, &[], &Cancellation::default()).is_err());
 }
+#[test]
+fn dependency_grants_are_read_only_and_not_discoverable() {
+    let uri = "file:///sdk/library";
+    let host = MemoryHost::new("file:///C:/work%20tree/", 4096, 0, Default::default())
+        .with_dependencies([(uri.to_owned(), "sdk".into())].into());
+    assert_eq!(&*host.read_dependency(uri).unwrap(), "sdk");
+    assert!(host.list().is_empty() && host.read("S", uri).is_err());
+    assert!(
+        host.apply(&[Change::Saved {
+            uri: uri.into(),
+            text: "attempt".into()
+        }])
+        .is_err()
+    );
+    assert!(
+        host.apply(&[Change::Saved {
+            uri: "file:///C:/work%20tree/a.rs".into(),
+            text: "ok".into()
+        }])
+        .is_ok()
+    );
+}
+#[test]
+fn releasing_one_attachment_preserves_another_session() {
+    let (p, h) = conformance::fixture_host();
+    let second = p.attach("W1", serde_json::Value::Null, 1024).unwrap();
+    p.apply(&second, &[edit("S2", 2, "keep")]).unwrap();
+    p.release(&h, None, "detach");
+    assert_eq!(&*second.read("S2", U).unwrap().text, "keep");
+    p.release(&second, None, "detach");
+    let fresh = p.attach("W1", serde_json::Value::Null, 1024).unwrap();
+    assert!(
+        fresh
+            .read("S2", U)
+            .unwrap()
+            .text
+            .starts_with("class Caller")
+    );
+}

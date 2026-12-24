@@ -145,10 +145,76 @@ pub trait LanguageProvider: Send + Sync {
     fn query(&self, h: &Handle, r: &Request, c: &Cancellation, receiver: &mut dyn FnMut(Page));
 }
 pub fn collect(p: &dyn LanguageProvider, h: &Handle, r: &Request, c: &Cancellation) -> Page {
-    let mut pages = Vec::new();
-    p.query(h, r, c, &mut |page| pages.push(page));
-    assert_eq!(pages.len(), 1, "one terminal response per cursor request");
-    pages.pop().unwrap()
+    let guard = Delivery::begin(h, r, c);
+    let mut result = None;
+    p.query(h, r, c, &mut |page| {
+        result = Some(if result.is_some() {
+            r.page(Status::Error, vec![])
+        } else {
+            page
+        })
+    });
+    guard.finish(result.unwrap_or_else(|| r.page(Status::Error, vec![])))
+}
+pub struct Delivery<'a> {
+    h: &'a Handle,
+    r: &'a Request,
+    c: &'a Cancellation,
+    original: Option<Result<Snapshot>>,
+}
+impl<'a> Delivery<'a> {
+    pub fn begin(h: &'a Handle, r: &'a Request, c: &'a Cancellation) -> Self {
+        Self {
+            h,
+            r,
+            c,
+            original: r.document.as_ref().map(|d| h.read(&r.session_id, &d.uri)),
+        }
+    }
+    pub fn finish(self, page: Page) -> Page {
+        let Self { h, r, c, original } = self;
+        let reject = |status| r.page(status, vec![]);
+        if c.cancelled() {
+            return reject(Status::Cancelled);
+        }
+        if r.contract != "H1"
+            || r.workspace_id != h.workspace
+            || page.contract != r.contract
+            || page.workspace_id != r.workspace_id
+            || page.session_id != r.session_id
+            || page.request_id != r.request_id
+            || page.items.len() > r.limit.unwrap_or(50).min(200)
+        {
+            return reject(Status::Error);
+        }
+        if page.revision != r.revision || h.revision() != r.revision {
+            return reject(Status::Stale);
+        }
+        if !matches!(page.status, Status::Ok | Status::Partial) {
+            return reject(page.status);
+        }
+        if page.status == Status::Partial
+            && (page.complete || page.reason.as_deref().is_none_or(str::is_empty))
+        {
+            return reject(Status::Error);
+        }
+        if let (Some(d), Some(before)) = (&r.document, original) {
+            let Ok(before) = before else {
+                return reject(Status::Error);
+            };
+            let Ok(now) = h.read(&r.session_id, &d.uri) else {
+                return reject(Status::Stale);
+            };
+            if before.version != d.version
+                || now.version != d.version
+                || now.revision != r.revision
+                || before.text != now.text
+            {
+                return reject(Status::Stale);
+            }
+        }
+        page
+    }
 }
 impl Request {
     pub fn page(&self, status: Status, items: Vec<Item>) -> Page {
@@ -313,3 +379,10 @@ impl Route {
         }) && other.next().is_none()
     }
 }
+#[cfg(feature = "sqlite")]
+pub mod index;
+#[cfg(feature = "parser")]
+pub mod parser;
+#[cfg(feature = "cli")]
+pub mod protocol;
+pub mod scheduler;

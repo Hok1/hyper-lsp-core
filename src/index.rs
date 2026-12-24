@@ -318,7 +318,6 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
         // Count protected files too. Unknown formats, quarantine copies and
         // orphan journals must never be reclaimed as disposable databases.
         let mut bytes = 0u64;
-        let mut files = Vec::new();
         let mut last = std::time::SystemTime::UNIX_EPOCH;
         let mut has_database = false;
         for suffix in ["-wal", "-shm", "-journal", ""] {
@@ -344,22 +343,21 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
                 has_database |= suffix.is_empty();
                 last = last.max(meta.modified().map_err(|_| Error::Unavailable)?);
                 bytes += meta.len();
-                files.push(path);
             }
         }
         if idle && has_database && bytes > 0 {
-            entries.push((last, lock, files, bytes))
+            entries.push((last, lock, dir, bytes))
         }
     }
     entries.sort_by_key(|e| e.0);
-    for (_, _lock, files, bytes) in entries {
+    for (_, _lock, dir, bytes) in entries {
         if total <= limit {
             break;
         }
-        // Probe only idle victims under pressure. The main file is last;
-        // release the read-only connection before removal on Windows.
+        // Probe only idle victims under pressure. Release the read-only
+        // connection before removal on Windows.
         let recognized = Connection::open_with_flags(
-            files.last().unwrap(),
+            dir.join("index-v1.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .and_then(|db| {
@@ -374,8 +372,19 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
         if !matches!(recognized, Ok(1)) {
             continue;
         }
-        for file in files {
-            fs::remove_file(file).map_err(|_| Error::Unavailable)?
+        // Opening even a read-only WAL database may have just created
+        // -wal and -shm. Recheck the known paths under the exclusive lock.
+        // Subtract only the bytes included in the original inventory.
+        for suffix in ["-wal", "-shm", "-journal", ""] {
+            let file = dir.join(format!("index-v1.sqlite{suffix}"));
+            match file.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    fs::remove_file(file).map_err(|_| Error::Unavailable)?
+                }
+                Ok(_) => return Err(Error::Denied),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(Error::Unavailable),
+            }
         }
         total -= bytes;
     }

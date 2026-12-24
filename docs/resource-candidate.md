@@ -1,6 +1,6 @@
 # Windows x64 资源候选 · 基于 v0.1.1
 
-发布基线 c858cb3d92c7a27d12889955dde39d75f1a446bd 保持有效。候选没有新公共接口、协议、依赖或常驻服务。未要求语言库切换 pin。以下是可复现的测试设计及代码检查结果，尚未执行 Rust 编译。
+发布基线 c858cb3d92c7a27d12889955dde39d75f1a446bd 保持有效。候选没有新公共接口、协议、依赖或常驻服务。未要求语言库切换 pin。本机不编译。以当前候选 SHA 对应的 Windows CI 为验收依据。
 
 ## 两个 Core 反例
 
@@ -15,9 +15,9 @@
 - [消费者夹具](../tests/resource_lifecycle.rs)用同一 8192 字节预算安排 1024 工作区任务、4096 源文本和 3072 提取额度，并检查两个会话复用 Arc。另一夹具使用 H1 真实响应样本，同一请求仅解码一次，跨失效不得复用旧视图。Session::facts 返回的热读 Arc 已能共享字节，未发现 Core 热命中主动再次解码 JSON 的调用。是否需要跨请求缓存已解码对象，仍须从语言侧测量解码次数、绑定耗时、实际展开字节与历史版本持有量。当前不引入第二个缓存。
 - 源码计量示例只说明公开入口可实现的生命周期。未自动覆盖进程全部来源、第三方分配、所有 SQLite 用量或任务间缓存。跨 Runtime 回收仅适用于共享 Runtime 内部申请的工作与事实租约，直接调用 Budget::reserve 仍按原约定拒绝超额请求。
 
-## 待安排的最小验证
+## 复现与验证
 
-测试先行提交 833d6b6 可用于复现两个反例。候选准备完成后在 Windows x64、既有依赖缓存下执行以下命令。禁止把尚未运行的用例记为通过。
+测试先行提交 833d6b6 可用于复现两个反例。在 Windows x64、既有依赖缓存下可执行以下命令。
 
 ~~~powershell
 cargo test --offline --locked -j1 --all-features --test shared_facts one_budget_can_reclaim_idle_facts -- --test-threads=1
@@ -26,4 +26,6 @@ cargo test --offline --locked -j1 --all-features --test resource_lifecycle --tes
 cargo clippy --offline --locked -j1 --all-features --lib --test resource_lifecycle --test shared_facts --test index -- -D warnings
 ~~~
 
-本轮仅运行 rustfmt 静态检查、git diff --check 和 Python 内存 SQLite 中的格式识别 SQL。无 records 表时没有返回行，有表时分别读取版本 1 和 99。此检查不覆盖 Rust 分支、Windows 文件锁或实际回收。
+本机仅运行 rustfmt 静态检查、git diff --check 和 Python 内存 SQLite 中的格式识别 SQL。无 records 表时没有返回行，有表时分别读取版本 1 和 99。此检查不覆盖 Rust 分支、Windows 文件锁或实际回收。
+
+[首次 Windows 运行](https://github.com/Hok1/hyper-lsp-core/actions/runs/51604533743) 的全功能配置有两项磁盘测试失败。SQLite 在只读探测期间可能创建 WAL 和共享内存文件。修订版在独占锁内确认库格式后重新检查四个固定路径，断言所有相关文件均已回收。额外的并发回归让两个 Worktree 各尝试 128 次拒租，对完成设置超时，释放固定租约后确认两边均可继续申请。CI 输出测试夹具中的实测字节，不能替代 Desktop 进程树内存验收。

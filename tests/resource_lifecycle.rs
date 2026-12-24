@@ -45,14 +45,21 @@ fn source_admission_precedes_io_and_shares_worker_and_fact_budget() {
         s.facts(&v, &Cancellation::default()).unwrap().as_slice(),
         4096usize.to_le_bytes()
     );
+    println!(
+        "source fixture peak={} held={}",
+        budget.peak(),
+        budget.in_use()
+    );
     assert_eq!(budget.peak(), 8192);
     drop((s, t));
+    println!("source fixture detached={}", budget.in_use());
     assert_eq!(budget.in_use(), 5120);
     drop(a);
     assert!(weak.upgrade().is_some());
     drop(held);
     assert!(weak.upgrade().is_none());
     drop((worker, source));
+    println!("source fixture released={}", budget.in_use());
     assert_eq!(budget.in_use(), 0);
 }
 
@@ -93,5 +100,48 @@ fn same_request_can_decode_a_shared_payload_once_but_must_check_generation() {
     assert_ne!(s.revision(), revision);
     assert!(matches!(s.facts(&view, &c), Err(Error::Stale)));
     drop((first, second, page, decode));
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn opposing_worktree_pressure_finishes_without_waiting_on_a_peer_lock() {
+    use std::{
+        sync::{Barrier, mpsc},
+        time::Duration,
+    };
+
+    let budget = Arc::new(Budget::new(512));
+    let pinned = budget.reserve(512).unwrap();
+    let views = ["one", "two"].map(|scope| {
+        let rt = Runtime::new(scope, ROOT, budget.clone()).unwrap();
+        rt.session("a").unwrap()
+    });
+    let start = Arc::new(Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    let tasks = views.map(|session| {
+        let start = start.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for _ in 0..128 {
+                start.wait();
+                assert!(matches!(session.reserve(1), Err(Error::BudgetExceeded)));
+            }
+            tx.send(session).unwrap();
+        })
+    });
+    drop(tx);
+    // A blocking second lock would also try to re-enter the caller's lock.
+    // Avoid a scoped join on timeout so that the regression fails promptly.
+    let a = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let b = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    for task in tasks {
+        task.join().unwrap();
+    }
+    assert_eq!(budget.in_use(), 512);
+    drop(pinned);
+    let left = a.reserve(256).unwrap();
+    let right = b.reserve(256).unwrap();
+    assert_eq!(budget.peak(), 512);
+    drop((left, right));
     assert_eq!(budget.in_use(), 0);
 }

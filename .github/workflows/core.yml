@@ -23,7 +23,7 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --workspace --all-targets ${{ matrix.flags }} -- -D warnings
-      - run: cargo test --offline --locked --workspace ${{ matrix.flags }}
+      - run: cargo test --offline --locked --workspace ${{ matrix.flags }} -- --show-output
       - if: matrix.flags == '--no-default-features'
         run: cargo test --offline --locked --workspace
       - run: cargo build --offline --locked --release ${{ matrix.flags }}

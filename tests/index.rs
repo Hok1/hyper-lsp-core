@@ -416,14 +416,24 @@ fn global_quota_counts_protected_files_but_reclaims_other_idle_worktrees() {
     std::fs::write(&quarantined, b"quarantine").unwrap();
     let dirs = [foreign, active.clone(), idle.clone(), orphan, idle.clone()];
     assert_eq!(trim_caches(&dirs, 0), Err(Error::BudgetExceeded));
-    assert!(!idle.join("index-v1.sqlite").exists());
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        assert!(
+            !idle.join(format!("index-v1.sqlite{suffix}")).exists(),
+            "leftover {suffix}"
+        );
+    }
     assert!(active.join("index-v1.sqlite").exists());
     assert_eq!(std::fs::read(&db).unwrap(), unknown);
     assert_eq!(std::fs::read(&isolated).unwrap(), b"no verified owner");
     assert_eq!(std::fs::read(&quarantined).unwrap(), b"quarantine");
     drop(live);
     let protected = (unknown.len() + b"no verified owner".len() + b"quarantine".len()) as u64;
-    assert_eq!(trim_caches(&dirs, protected), Ok(protected));
+    let remaining = trim_caches(&dirs, protected);
+    println!(
+        "aggregate fixture unknown={} protected={protected} remaining={remaining:?}",
+        unknown.len()
+    );
+    assert_eq!(remaining, Ok(protected));
     assert!(!active.join("index-v1.sqlite").exists());
     std::fs::remove_dir_all(root).unwrap();
 }

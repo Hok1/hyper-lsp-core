@@ -12,6 +12,12 @@
 - Session.handle 是只读 H1/Hosted 适配器。revision 由运行时维护，基础和配置变化推进所有会话，覆盖变化只推进当前会话。用同一个句柄读取请求 revision 和 Hosted generation。它不支持写入、旧式 submit、事件订阅或外部依赖读取。语言侧把错误映射为现有取消、过期、预算或不完整状态，不把缺失当作确定的无结果。最终交付仍须经 collect 或 Hosted 校验。
 - release(Some(id))、release(None) 或释放最后一个 Session 和关联 Handle 可解除该连接。最后一个连接解除时清空事实。revoke 永久关闭整个授权域，清理基础输入、覆盖与注册器，拒绝在途提交。已交出的 Arc 在读者释放前仍持有数据和租约，无法远程抹除。提供者必须配合取消，等待者可独立退出。
 
+## 版本与票据
+
+- editor version 只在同一会话、同一 URI 的覆盖内比较。S1、S2 同为版本 2 可以保存不同草稿。Edit 或 Close 推进对应会话 revision 和覆盖代次，使该会话之前的 View 失效。关闭后重新取票即可复用基础结果。其他会话原票据不受影响。解除连接后旧票据返回 Denied。
+- 重新 install P（包括只改 config 或编码 version）或 invalidate P 的消费者会推进所有活动会话的 revision。普通请求和 Hosted 页需要按新 revision 重新发起。P 被替换的槽位对应旧 View 返回 Stale。Q 的原 View 仍有效，新取 Q 票据也复用未淘汰的缓存。当前无单独卸载 provider 的接口。
+- 文件真正删除时，所有 provider 对该 URI 的基础 View 均返回 Stale，未覆盖的会话再取票返回 Missing。未保存覆盖继续由各自会话管理。缓存压力下票据有效也可能需要重新提取。
+
 ## 最小调用
 
 以下用单词长度示意 opaque 编码。可执行的普通与 Hosted 双入口样例在 [Consumer 测试](../tests/shared_facts.rs)。
@@ -37,7 +43,7 @@ fn file_facts() -> Result<()> {
 
 ## 验收回执
 
-Windows x64，Cargo 1.97.1，既有缓存，串行离线。以下命令实际通过。全功能目标共 71 项，含新增 16 项；无默认功能复跑相同 16 项。Windows 链接器对 runtime 输出建库提示，测试退出码为 0。
+Windows x64，Cargo 1.97.1，既有缓存，串行离线。以下命令实际通过。全功能目标共 73 项，含共享事实 18 项；无默认功能复跑相同 18 项。Windows 链接器对 runtime 输出建库提示，测试退出码为 0。
 
 ~~~powershell
 cargo fmt --all -- --check
@@ -48,6 +54,8 @@ cargo test --locked --offline -j1 --no-default-features --test shared_facts -- -
 
 | 夹具观测 | 结果 |
 |---|---|
+| 同 URI，S1/S2 不同草稿均为版本 2，S3 无覆盖 | 基础及两份草稿共 3 次。交替、关闭 S1 并解除连接后仍为 3 次 |
+| 同 URI，P 依次改配置、改编码版本、显式失效 | P 含首次共 4 次，Q 共 1 次。随后删除文件，两者基础票据均过期 |
 | 同 URI 两提供者，A/P → B/Q → B/P | 提取共 2 次 |
 | A/B 并发读基础，同时取消另一个等待者 | 提取 1 次，两个有效读者成功，等待者在首个提取结束前收到 Cancelled |
 | A/B 交替、A 草稿、释放后同名重连 | 共 2 次，基础和草稿各 1 次 |

@@ -585,3 +585,110 @@ fn oversized_job_cannot_flush_another_providers_cache() {
     read(&a, &p).unwrap();
     assert_eq!(n.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn equal_editor_versions_keep_two_drafts_and_a_clean_reader_isolated() {
+    let rt = runtime(Arc::new(Budget::new(4096)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    let p = key("p");
+    rt.install(p.clone(), 512, move |_, text, _| {
+        n.fetch_add(1, Ordering::SeqCst);
+        Ok(text.as_bytes().to_vec())
+    })
+    .unwrap();
+    let a = rt.session("S1").unwrap();
+    let b = rt.session("S2").unwrap();
+    let clean = rt.session("S3").unwrap();
+    let base = clean.view(&p, FILE).unwrap();
+    assert_eq!(read(&clean, &base).unwrap(), b"base");
+    for (id, text) in [("S1", "alpha"), ("S2", "bravo")] {
+        rt.apply(&[Change::Edit {
+            session: id.into(),
+            document: Document {
+                uri: FILE.into(),
+                version: 2,
+            },
+            text: text.into(),
+        }])
+        .unwrap();
+    }
+    let first = a.view(&p, FILE).unwrap();
+    let second = b.view(&p, FILE).unwrap();
+    for _ in 0..2 {
+        assert_eq!(read(&a, &first).unwrap(), b"alpha");
+        assert_eq!(read(&b, &second).unwrap(), b"bravo");
+        assert_eq!(read(&clean, &base).unwrap(), b"base");
+    }
+    assert_eq!(read(&b, &first), Err(Error::Denied));
+    assert_eq!(read(&a, &second), Err(Error::Denied));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    rt.apply(&[Change::Close {
+        session: "S1".into(),
+        uri: FILE.into(),
+    }])
+    .unwrap();
+    assert_eq!(read(&a, &first), Err(Error::Stale));
+    assert_eq!(read(&a, &a.view(&p, FILE).unwrap()).unwrap(), b"base");
+    drop(a);
+    assert_eq!(read(&b, &second).unwrap(), b"bravo");
+    assert_eq!(read(&clean, &base).unwrap(), b"base");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn provider_changes_preserve_sibling_facts_until_the_file_is_deleted() {
+    let rt = runtime(Arc::new(Budget::new(4096)));
+    let p_calls = Arc::new(AtomicUsize::new(0));
+    let q_calls = Arc::new(AtomicUsize::new(0));
+    let install = |id: Analysis, calls: &Arc<AtomicUsize>| {
+        let n = calls.clone();
+        let label = format!("{}:{}:{}", id.provider, id.config, id.version);
+        rt.install(id, 512, move |_, _, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(label.as_bytes().to_vec())
+        })
+        .unwrap();
+    };
+    let mut p = key("p");
+    let q = key("q");
+    install(p.clone(), &p_calls);
+    install(q.clone(), &q_calls);
+    let s = rt.session("S1").unwrap();
+    let sibling = s.view(&q, FILE).unwrap();
+    let check_q = || {
+        assert_eq!(read(&s, &sibling).unwrap(), b"q:debug:1");
+        assert_eq!(read(&s, &s.view(&q, FILE).unwrap()).unwrap(), b"q:debug:1");
+        assert_eq!(q_calls.load(Ordering::SeqCst), 1);
+    };
+    let mut current = s.view(&p, FILE).unwrap();
+    assert_eq!(read(&s, &current).unwrap(), b"p:debug:1");
+    check_q();
+    for (config, version, expected) in
+        [("release", 1, "p:release:1"), ("release", 2, "p:release:2")]
+    {
+        let before = s.revision();
+        p.config = config.into();
+        p.version = version;
+        install(p.clone(), &p_calls);
+        assert_ne!(s.revision(), before);
+        assert_eq!(read(&s, &current), Err(Error::Stale));
+        current = s.view(&p, FILE).unwrap();
+        assert_eq!(read(&s, &current).unwrap(), expected.as_bytes());
+        check_q();
+    }
+    let before = s.revision();
+    rt.invalidate(&p, &[FILE]).unwrap();
+    assert_ne!(s.revision(), before);
+    assert_eq!(read(&s, &current), Err(Error::Stale));
+    current = s.view(&p, FILE).unwrap();
+    assert_eq!(read(&s, &current).unwrap(), b"p:release:2");
+    check_q();
+    assert_eq!(p_calls.load(Ordering::SeqCst), 4);
+    rt.apply(&[Change::Deleted { uri: FILE.into() }]).unwrap();
+    for (id, ticket) in [(&p, &current), (&q, &sibling)] {
+        assert_eq!(read(&s, ticket), Err(Error::Stale));
+        assert!(matches!(s.view(id, FILE), Err(Error::Missing)));
+    }
+    assert_eq!(q_calls.load(Ordering::SeqCst), 1);
+}

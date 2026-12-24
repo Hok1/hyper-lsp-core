@@ -1,6 +1,6 @@
-# Windows x64 资源候选 · 基于 v0.1.1
+# Windows x64 0.1.2 资源回收与验收
 
-发布基线 c858cb3d92c7a27d12889955dde39d75f1a446bd 保持有效。候选没有新公共接口、协议、依赖或常驻服务。未要求语言库切换 pin。本机不编译。以当前候选 SHA 对应的 Windows CI 为验收依据。
+上一版本 c858cb3d92c7a27d12889955dde39d75f1a446bd 保持有效。本补丁没有新公共接口、协议、依赖或常驻服务。本机不编译。[候选 817f189 的 Windows CI](https://github.com/Hok1/hyper-lsp-core/actions/runs/51604927405) 两项均通过。正式发布以同一发布提交的 main 验收为准。
 
 ## 两个 Core 反例
 
@@ -26,6 +26,8 @@ cargo test --offline --locked -j1 --all-features --test resource_lifecycle --tes
 cargo clippy --offline --locked -j1 --all-features --lib --test resource_lifecycle --test shared_facts --test index -- -D warnings
 ~~~
 
-本机仅运行 rustfmt 静态检查、git diff --check 和 Python 内存 SQLite 中的格式识别 SQL。无 records 表时没有返回行，有表时分别读取版本 1 和 99。此检查不覆盖 Rust 分支、Windows 文件锁或实际回收。
+候选阶段本机仅运行 rustfmt 静态检查、git diff --check 和 Python 内存 SQLite 中的格式识别 SQL。无 records 表时没有返回行，有表时分别读取版本 1 和 99。此检查不覆盖 Rust 分支、Windows 文件锁或实际回收。
 
 [首次 Windows 运行](https://github.com/Hok1/hyper-lsp-core/actions/runs/51604533743) 的全功能配置有两项磁盘测试失败。SQLite 在只读探测期间可能创建 WAL 和共享内存文件。修订版在独占锁内确认库格式后重新检查四个固定路径，断言所有相关文件均已回收。额外的并发回归让两个 Worktree 各尝试 128 次拒租，对完成设置超时，释放固定租约后确认两边均可继续申请。CI 输出测试夹具中的实测字节，不能替代 Desktop 进程树内存验收。
+
+候选实测为全功能 94 项、默认与无默认功能各 56 项。源码预留夹具的显式租约峰值 8192 字节，解除连接后 5120 字节，释放后归零。磁盘夹具保留 4123 字节，含 4096 字节未知格式文件。

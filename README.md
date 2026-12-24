@@ -1,6 +1,6 @@
 # hyper-lsp-core
 
-Hyper LSP 的共享 Rust 库。MIT，0.1.1 [发布与校验](docs/release.md)。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询，CLI 使用同一组虚拟文件。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
+Hyper LSP 的共享 Rust 库。MIT，0.1.2 [发布与校验](docs/release.md)。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询，CLI 使用同一组虚拟文件。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
 
 ## 本地运行
 
@@ -19,13 +19,15 @@ cargo run --offline --locked --features cli -- --stdio
 
 ## 嵌入
 
+0.1.2 改进[跨工作区回收及全局磁盘清点](docs/resource-candidate.md)。
+
 [共享会话](docs/shared-facts.md)默认仅使用内存。Windows x64 的可选 sqlite 功能支持[按需持久化及重启复用](docs/persisted-facts.md)。集成多个语言库时，统一把下例 tag 换成 GitHub Release 的 manifest.json 中 sdk_pin 对应的 rev，不要混用两种 Git 依赖来源。
 
 Java、Web、Rust 和 Desktop 可在同一依赖图中锁定下列代码提交。默认功能不启动后台线程。详见[交接回执](docs/README.md#7-core-运行时交接回执)。
 
 ```toml
 [dependencies]
-hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", tag = "v0.1.1", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", tag = "v0.1.2", default-features = false }
 ```
 
 - [最小调用](examples/minimal_host.rs)使用 [LanguageProvider](src/lib.rs) 的同步 query。每次游标请求回调一次，终态与本页一起返回。使用 collect 在交付前复核身份、版本和取消。下一页更换 requestId，保留其余查询字段。只有首页唯一完整 exact 命中可通过 Page::direct 直达。

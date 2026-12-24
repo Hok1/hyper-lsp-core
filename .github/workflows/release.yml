@@ -16,7 +16,10 @@ concurrency: core-release
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     permissions:
       actions: read
       contents: write
@@ -28,6 +31,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Verify exact CI run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,11 +45,10 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.run_id }}
-          pattern: release-*
-          merge-multiple: true
+          name: release-windows-latest
           path: target/dist
       - run: |
-          python3 .github/release.py manifest "$TAG"
+          python .github/release.py manifest "$TAG"
           cd target/dist
           sha256sum -c SHA256SUMS
           cat manifest.json
@@ -52,4 +57,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          gh release create "$TAG" --verify-tag --title "hyper-lsp-core $TAG" --notes "Commit $GITHUB_SHA. SDK pin $(jq -r .sdk_pin target/dist/manifest.json). Source crate and optional fixture CLI. CI $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID. See docs/release.md and SHA256SUMS." target/dist/*
+          gh release create "$TAG" --verify-tag --title "hyper-lsp-core $TAG" --notes "Commit $GITHUB_SHA. SDK pin $(jq -r .sdk_pin target/dist/manifest.json). Source crate and optional Windows x64 fixture CLI. CI $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID. See docs/release.md and SHA256SUMS." target/dist/*

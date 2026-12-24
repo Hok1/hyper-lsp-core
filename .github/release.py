@@ -11,8 +11,7 @@ import tomllib
 import zipfile
 
 PIN = "ac5c76afda7f66d0abe32e25f8e9d35a874f4aac"
-TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc",
-           "x86_64-apple-darwin", "aarch64-apple-darwin")
+TARGET = "x86_64-pc-windows-msvc"
 package = tomllib.loads(Path("Cargo.toml").read_text())["package"]
 name, version = package["name"], package["version"]
 prefix = f"{name}-{version}"
@@ -25,9 +24,9 @@ def output(*args):
 
 def bundle():
     target = output("rustc", "-vV").split("host: ")[1].splitlines()[0]
-    if target not in TARGETS:
+    if target != TARGET:
         sys.exit("Unexpected host")
-    binary = name + (".exe" if os.name == "nt" else "")
+    binary = name + ".exe"
     exe = Path("target/release") / binary
     print("All-features baseline bytes", exe.stat().st_size)
     subprocess.run(["cargo", "build", "--locked", "--offline", "--release",
@@ -55,19 +54,18 @@ def bundle():
                     z.write(file, f"licenses/{key}/{file.name}")
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(archive) as z:
         cli = Path(z.extract(binary, tmp))
-        cli.chmod(0o755)
-        subprocess.run([sys.executable, ".github/smoke.py", cli, version], check=True)
-    if target == TARGETS[0]:
-        subprocess.run(["cargo", "package", "--offline", "--locked", "--no-verify"], check=True)
-        crate = Path("target/package") / f"{prefix}.crate"
-        shutil.copy2(crate, dist)
-        with tarfile.open(crate) as tar:
-            info = json.load(tar.extractfile(f"{prefix}/.cargo_vcs_info.json"))
-            if info["git"] != {"sha1": output("git", "rev-parse", "HEAD")}:
-                sys.exit("Unexpected crate revision")
-            for src in Path("src").rglob("*.rs"):
-                if tar.extractfile(f"{prefix}/{src.as_posix()}").read() != src.read_bytes():
-                    sys.exit("Packaged source mismatch")
+        z.extract("docs/fixtures.json", tmp)
+        subprocess.run([sys.executable, Path(".github/smoke.py").resolve(), cli, version], cwd=tmp, check=True)
+    subprocess.run(["cargo", "package", "--offline", "--locked", "--no-verify"], check=True)
+    crate = Path("target/package") / f"{prefix}.crate"
+    shutil.copy2(crate, dist)
+    with tarfile.open(crate) as tar:
+        info = json.load(tar.extractfile(f"{prefix}/.cargo_vcs_info.json"))
+        if info["git"] != {"sha1": output("git", "rev-parse", "HEAD")}:
+            sys.exit("Unexpected crate revision")
+        for src in Path("src").rglob("*.rs"):
+            if tar.extractfile(f"{prefix}/{src.as_posix()}").read() != src.read_bytes():
+                sys.exit("Packaged source mismatch")
 
 
 def manifest(tag):
@@ -76,7 +74,7 @@ def manifest(tag):
     subprocess.run(["git", "merge-base", "--is-ancestor", PIN, "HEAD"], check=True)
     subprocess.run(["git", "diff", "--exit-code", PIN, "HEAD", "--",
                     "src", "Cargo.toml", "Cargo.lock", "docs/contract.md"], check=True)
-    expected = {f"{prefix}-{t}.zip": t for t in TARGETS}
+    expected = {f"{prefix}-{TARGET}.zip": TARGET}
     expected[f"{prefix}.crate"] = "source"
     if set(expected) != {p.name for p in dist.iterdir()}:
         sys.exit("Unexpected release files")
@@ -93,7 +91,7 @@ def manifest(tag):
     meta.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     sums = "".join(f"{a['sha256']}  {a['name']}\n" for a in assets)
     sums += hashlib.sha256(meta.read_bytes()).hexdigest() + "  manifest.json\n"
-    (dist / "SHA256SUMS").write_text(sums, encoding="ascii")
+    (dist / "SHA256SUMS").write_text(sums, encoding="ascii", newline="\n")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,9 @@ fn current(tx: &Transaction) -> Result<u64> {
 impl Index {
     /// Use a host-owned per-workspace cache directory outside the source tree.
     pub fn open(dir: &Path, workspace: &str) -> Result<Self> {
+        Self::open_inner(dir, workspace, false)
+    }
+    fn open_inner(dir: &Path, workspace: &str, shared_facts: bool) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|_| Error::Unavailable)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -35,6 +38,12 @@ impl Index {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if !matches!(version, 0 | 1) {
             return Err(Error::Invalid);
+        }
+        // Set geometry before WAL or the first schema write. The composite
+        // key and payload of a typical shared fact exceed a 4 KiB index
+        // page's inline threshold. Never repack a populated cache in place.
+        if shared_facts && version == 0 {
+            db.execute_batch("PRAGMA page_size=8192;")?;
         }
         db.busy_timeout(std::time::Duration::ZERO)?;
         db.execute_batch(

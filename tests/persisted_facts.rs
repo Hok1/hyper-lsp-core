@@ -795,3 +795,40 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
         assert_eq!(stats.last_error, None);
     }
 }
+
+#[test]
+fn legacy_four_kib_cache_keeps_authorized_rows_and_page_geometry() {
+    let dir = CacheDir::new();
+    let p = key("java");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let check = || {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        rt.apply(&[save(X, "alpha")]).unwrap();
+        let s = rt.session("a").unwrap();
+        assert_eq!(read(&s, &p, X).unwrap(), "java/debug/1:alpha");
+        rt.cache_stats().unwrap()
+    };
+    assert_eq!(check().writes, 1);
+    let path = dir.0.join("index-v1.sqlite");
+    // Construct the legacy physical format on this disposable fixture only.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; VACUUM;")
+        .unwrap();
+    assert!(matches!(
+        Runtime::open_cached(
+            "other",
+            ROOT,
+            Arc::new(Budget::new(2_000_000)),
+            &dir.0,
+            DISK
+        ),
+        Err(Error::Denied)
+    ));
+    assert_eq!(check().hits, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    assert_eq!(page, 4096);
+}

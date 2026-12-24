@@ -154,7 +154,7 @@ impl Store {
             .set_len(0)
             .and_then(|()| exclusive.sync_all())
             .map_err(|_| Error::Denied)?;
-        let mut index = Index::open(dir, &identity)?;
+        let mut index = Index::open_inner(dir, &identity, true)?;
         // Leave headroom for a rollback journal. No persistent WAL or mapping.
         index.0.execute_batch(&format!(
             "PRAGMA journal_mode=DELETE; PRAGMA mmap_size=0;

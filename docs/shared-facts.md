@@ -85,7 +85,7 @@ cargo test --locked --offline -j1 --no-default-features --test shared_facts -- -
 
 各仓在真实 Provider 提取点计数，对照原入口跑两个会话、编辑关闭、保存改名、依赖与配置变化、错误和竞争样本。报告解析次数、正确直达分母、错跳、候选、Partial、延迟和 Windows 内存，禁止以降低召回达成零错跳。阶段二再验证版本化 SQLite 与重启零重分析。
 
-## 分批释放已保存源码（候选）
+## 分批释放已保存源码（v0.1.3）
 
 v0.1.2 的 Close 仅关闭编辑覆盖，Deleted 表示真实删除，Rescan 表示完整清单。分批加载请用 Saved，保留同一个授权 Runtime。宿主提交并丢弃输入 Change 和源码 Arc 后，在分析前记录会话代次。
 

@@ -15,11 +15,11 @@ python .github/release.py bundle
 After both Windows Core checks (--all-features and --no-default-features) pass on main, dispatch Release on main with the successful push run ID and the unused Cargo version tag. Release consumes the same build artifacts, rejects a mismatched SHA or version and creates a fresh tag. Never retarget a published tag.
 
 ```sh
-gh workflow run release.yml --ref main -f tag=v0.1.2 -f run_id=RUN_ID
-gh release download v0.1.2 -R Hok1/hyper-lsp-core
+gh workflow run release.yml --ref main -f tag=v0.1.3 -f run_id=RUN_ID
+gh release download v0.1.3 -R Hok1/hyper-lsp-core
 sha256sum -c SHA256SUMS
-gh attestation verify hyper-lsp-core-0.1.2.crate -R Hok1/hyper-lsp-core
-gh attestation verify hyper-lsp-core-0.1.2-x86_64-pc-windows-msvc.zip -R Hok1/hyper-lsp-core
+gh attestation verify hyper-lsp-core-0.1.3.crate -R Hok1/hyper-lsp-core
+gh attestation verify hyper-lsp-core-0.1.3-x86_64-pc-windows-msvc.zip -R Hok1/hyper-lsp-core
 ```
 
 manifest.json lists the Windows x64 target, source package, exact bytes and SHA-256 digests. Unzip the native CLI and run it in the extracted directory.

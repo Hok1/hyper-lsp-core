@@ -101,3 +101,17 @@ fn hot_cache_preserves_pins_and_yields_idle_budget() {
     drop(pin);
     assert!(budget.reserve(10).is_ok());
 }
+#[test]
+fn desktop_can_observe_lease_pressure_without_retaining_tasks() {
+    use hyper_lsp_core::Budget;
+    let budget = Budget::new(100);
+    let a = budget.reserve(60).unwrap();
+    assert!(budget.reserve(41).is_err());
+    let b = budget.reserve(20).unwrap();
+    assert_eq!(budget.in_use(), 80);
+    drop(a);
+    drop(b);
+    assert_eq!(budget.in_use(), 0);
+    assert_eq!(budget.peak(), 80);
+    assert_eq!(budget.denials(), 1);
+}

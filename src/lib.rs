@@ -198,6 +198,28 @@ impl<'a> Delivery<'a> {
         {
             return reject(Status::Error);
         }
+        let allow_dependency = matches!(
+            r.operation,
+            Operation::Definition | Operation::Implementation | Operation::TypeDefinition
+        );
+        for item in &page.items {
+            if item.range.start > item.range.end {
+                return reject(Status::Error);
+            }
+            match h.read(&r.session_id, &item.uri) {
+                Ok(target) if target.revision != r.revision => return reject(Status::Stale),
+                Ok(_) => {}
+                Err(Error::Denied | Error::Missing)
+                    if allow_dependency && h.read_dependency(&item.uri).is_ok() => {}
+                Err(_) => return reject(Status::Error),
+            }
+        }
+        if c.cancelled() {
+            return reject(Status::Cancelled);
+        }
+        if h.revision() != r.revision {
+            return reject(Status::Stale);
+        }
         if let (Some(d), Some(before)) = (&r.document, original) {
             let Ok(before) = before else {
                 return reject(Status::Error);

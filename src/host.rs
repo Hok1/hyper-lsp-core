@@ -79,6 +79,9 @@ pub struct Replacement {
     pub facts: Vec<Fact>,
 }
 pub struct Budget {
+    capacity: usize,
+    peak: std::sync::atomic::AtomicUsize,
+    denials: std::sync::atomic::AtomicUsize,
     available: Arc<std::sync::atomic::AtomicUsize>,
 }
 pub struct Lease {
@@ -86,22 +89,41 @@ pub struct Lease {
     bytes: usize,
 }
 impl Budget {
+    /// Explicit reservations only. Excludes process overhead and external allocators.
+    pub fn in_use(&self) -> usize {
+        self.capacity - self.available.load(Ordering::Acquire)
+    }
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::Acquire)
+    }
+    pub fn denials(&self) -> usize {
+        self.denials.load(Ordering::Acquire)
+    }
     pub fn new(bytes: usize) -> Self {
         Self {
+            capacity: bytes,
+            peak: 0.into(),
+            denials: 0.into(),
             available: Arc::new(bytes.into()),
         }
     }
     pub fn reserve(&self, bytes: usize) -> Result<Lease> {
         let mut left = self.available.load(Ordering::Acquire);
         loop {
-            let next = left.checked_sub(bytes).ok_or(Error::BudgetExceeded)?;
+            let Some(next) = left.checked_sub(bytes) else {
+                self.denials.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::BudgetExceeded);
+            };
             match self.available.compare_exchange_weak(
                 left,
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => {
+                    self.peak.fetch_max(self.capacity - next, Ordering::Release);
+                    break;
+                }
                 Err(actual) => left = actual,
             }
         }

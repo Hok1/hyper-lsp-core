@@ -175,3 +175,13 @@ fn reusable_suite_checks_empty_partial_and_budget() {
     assert_eq!(page.status, Status::Partial);
     assert!(!page.complete && page.reason.is_some() && page.items.is_empty());
 }
+#[test]
+fn reject_provider_pages_targeting_another_root() {
+    let (_, h) = conformance::fixture_host();
+    let c = Cancellation::default();
+    let r = request();
+    let mut items = conformance::fixture_host().0.targets;
+    items[0].uri = "file:///another-worktree/Api.java".into();
+    let result = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
+    assert!(result.items.is_empty() && result.status == Status::Error);
+}

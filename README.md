@@ -1,6 +1,6 @@
 # hyper-lsp-core
 
-Hyper LSP 的共享 Rust 库。MIT，0.1.0 开发版。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询，CLI 使用同一组虚拟文件。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
+Hyper LSP 的共享 Rust 库。MIT，0.1.0 [发布与校验](docs/release.md)。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询，CLI 使用同一组虚拟文件。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
 
 ## 本地运行
 
@@ -23,7 +23,7 @@ Java、Web、Rust 和 Desktop 可在同一依赖图中锁定下列代码提交�
 
 ```toml
 [dependencies]
-hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "c3364269ae39f4f2d31e91491e23af947de7364d", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "ac5c76afda7f66d0abe32e25f8e9d35a874f4aac", default-features = false }
 ```
 
 - [最小调用](examples/minimal_host.rs)使用 [LanguageProvider](src/lib.rs) 的同步 query。每次游标请求回调一次，终态与本页一起返回。使用 collect 在交付前复核身份、版本和取消。下一页更换 requestId，保留其余查询字段。只有首页唯一完整 exact 命中可通过 Page::direct 直达。

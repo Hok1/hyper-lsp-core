@@ -1,5 +1,8 @@
 name: Core
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
 permissions:
   contents: read
 jobs:
@@ -12,12 +15,24 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - if: matrix.flags == '--all-features'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: rustup component add rustfmt clippy
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
       - run: cargo clippy --offline --locked --workspace --all-targets ${{ matrix.flags }} -- -D warnings
       - run: cargo test --offline --locked --workspace ${{ matrix.flags }}
       - run: cargo build --offline --locked --release ${{ matrix.flags }}
+      - if: matrix.flags == '--all-features'
+        run: python .github/release.py bundle
+      - if: matrix.flags == '--all-features'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: target/dist/*
+          if-no-files-found: error
       - if: matrix.flags == '--all-features'
         shell: bash
         run: |

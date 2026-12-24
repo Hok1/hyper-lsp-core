@@ -52,3 +52,46 @@ H1 尚未冻结，开发可先使用 [契约](contract.md) 和 [示例](fixtures
 ~~~
 
 本次划分沿用已确认的产品范围。H1 字段、命令拼写、实现顺序与夹具是建议的首版协作约定，由 Core 在 G0 完成编译验证。
+
+## 6. Core 首轮交接回执
+
+Hok1/hyper-lsp-core · 本地 main · 代码 SHA `9ddad1f0f6ba7deb8c03dcae96c9c5867a91c475` · crate 0.1.0 · H1 草案。Cargo.lock 已提交。无语言仓或 Desktop 依赖。没有推送、发版或完成 G0 联合冻结。Java、Web、Rust 和 Desktop 可先按[本地路径](../README.md)验证。远端包含该提交后再使用以下锁定配置。
+
+```toml
+[dependencies]
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "9ddad1f0f6ba7deb8c03dcae96c9c5867a91c475", default-features = false }
+```
+
+[API 变更](../CHANGELOG.md) · [HostServices](../src/host.rs) · [LanguageProvider](../src/lib.rs) · [取消与候选示例](../tests/h1.rs) · [事件、租约与隔离示例](../tests/host.rs) · [进程测试](../tests/process.rs)。
+
+### 验证环境与证据
+
+Windows x86_64-pc-windows-msvc，i5-12500H，rustc / cargo 1.97.1，Clippy 0.1.97，rustfmt 1.9.0。首次通过 Cargo 拉取依赖，后续锁定离线运行。执行 cargo fmt --all -- --check 通过。下列命令分别在 --no-default-features 和 --all-features 下通过，完整功能为 sqlite、parser、cli。
+
+```sh
+cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --offline --all-features -q
+cargo build --release --offline --locked --all-features
+cargo build --release --offline --locked --all-features --examples
+cargo run --offline --locked --example minimal_host -q
+```
+
+最小配置 14 个集成测试，完整配置 20 个，独立单元测试与文档测试均为 0。完整构建有 MSVC 创建导入库的信息提示。夹具 [fixtures.json](fixtures.json) Git blob 8cabbd96c234f1f3a80a5fb2545552be0bfd9802。库和 CLI 逐字段比对 response，stdio 比对 URI 和范围。定义成功样本仅 1 个，预期 Api.java 的 run，0 行 [21,24)，命中 1，错跳和漏查各 0。另测推断重载、无结果、取消、过期、预算、部分结果、权限拒绝及未知操作。没有真实语言准确率结论。
+
+### 资源数据
+
+release 全功能构建后执行 `./examples/measure.ps1`。[三轮原始结果](measure.jsonl)来自[基准程序](../examples/measure.rs)。每轮 1 万次同一内存定义查询，SQLite 每条只有一个 File 事实。新库计时包含建库与单事务写入，重启计时包含重新打开及逐条读取，未测冷磁盘或真实解析。
+
+|轮次|定义 P95 μs|千条新库 ms|万条新库 ms|万条重开全读 ms|万条中重写一条 ms|驱动峰值工作集 MB|
+|---|---:|---:|---:|---:|---:|---:|
+|1|4.8|15.102|34.424|41.936|2.554|12.026|
+|2|4.8|12.159|29.289|40.601|2.662|12.042|
+|3|2.7|9.814|23.606|33.772|1.771|11.997|
+
+CLI 2,245,632 字节，示例 2,046,976 字节，均未压缩。驱动 PeakWorkingSet64 包含共享页，轮询等待 5 ms，分别读到 11、6、5 个样本，可能错过退出前变化。未扣基线，未测完整进程树 Private Working Set、常态、残留及安装包增量，不计入 Desktop 门禁。
+
+### 降级与待办
+
+- 内存宿主不打开真实项目路径，符号链接、真实 Worktree 和系统监听恢复未验证。仅注入显式依赖。事件丢失需宿主校准。队列验证 10 万次入队，抢占依赖任务配合。尚未提供完整常驻工作线程和全局缓存淘汰。
+- SQLite 是独立逻辑存储。MemoryHost.submit 返回 Unavailable，宿主需绑定持久层。缺少跨文件反向失效、跨版本迁移实测、锁冲突注入及磁盘配额回收。损坏恢复隔离旧文件后需重新索引。Tree-sitter 输入和时间受限，未测全量 AST 内存上限。
+- 进程只提供夹具定义查询。未支持的请求返回 unsupported 或协议错误。缺少其他操作的通用 LSP 映射、协商候选和真实工程 CLI。未运行 Linux、macOS、远端 CI、消费者编译及 G1–G3 联调。四方应在各自仓库回报同一 SHA 的验证结果后再决定冻结。

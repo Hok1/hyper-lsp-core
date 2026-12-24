@@ -19,11 +19,11 @@ cargo run --offline --locked --features cli -- --stdio
 
 ## 嵌入
 
-同一工作区本地调试可使用以下配置。共享构建请按[交接回执](docs/README.md)锁定代码提交。
+Java、Web、Rust 和 Desktop 可在同一依赖图中锁定下列代码提交。默认功能不启动后台线程。详见[交接回执](docs/README.md#7-core-运行时交接回执)。
 
 ```toml
 [dependencies]
-hyper-lsp-core = { path = "../hyper-lsp-core", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "c3364269ae39f4f2d31e91491e23af947de7364d", default-features = false }
 ```
 
 - [最小调用](examples/minimal_host.rs)使用 [LanguageProvider](src/lib.rs) 的同步 query。每次游标请求回调一次，终态与本页一起返回。使用 collect 在交付前复核身份、版本和取消。下一页更换 requestId，保留其余查询字段。只有首页唯一完整 exact 命中可通过 Page::direct 直达。
@@ -32,6 +32,18 @@ hyper-lsp-core = { path = "../hyper-lsp-core", default-features = false }
 - 可选 sqlite 提供 [Index](src/index.rs)。为每个工作区分配独立应用数据目录。replace 原子替换整文件事实，空列表删除。读取通过 snapshot。独占启动时才可调用 recover，返回 true 需重建。未知版本拒绝打开。禁止传入源码目录。
 - 可选 parser 提供 [Tree-sitter 回调](src/parser.rs)。语言仓注入兼容语法，逐文件限制输入和解析时间，语法错误返回不完整标记。提取回调需自行控制耗时。cli 启用[进程适配](src/protocol.rs)。默认库不启动线程或加载 SQLite、语法包。
 - 其他仓可在独立的 W1 测试句柄上调用 [conformance::check_definition](src/conformance.rs)，校验共享 Java 夹具。其余语言可用 fixture_host 的宿主、collect 和自有预期集，不应声明 Java 能力。
+
+## 宿主接入
+
+|能力|入口与约束|
+|---|---|
+|文件系统|可选 `disk` 的 ReadRoot 由宿主指定已授权目录。read 仅接受范围内相对路径和显式字节上限。scan 受条目数和取消令牌限制，Inventory::changes 比较大小与修改时间，作为监听丢失后的校准提示。首次加载和跳转前仍要核实内容。|
+|索引|可选 `sqlite` 的 MemoryHost::indexed 绑定独立的 Index。通过 HostServices::submit 交付整文件事实，保存、改名、删除和 rescan 在提交成功后发布 revision。Edge.target 可使用目标文件 URI 触发传递失效。符号 ID 关系需要语言仓另提交对应文件依赖。|
+|符号|ReadSnapshot::symbols 提供分页召回。MemoryHost::workspace_symbols 会从当前会话结果中隐藏存在未保存更改的文件，语言仓合并覆盖后再判断是否完整。订阅事件和回收见 [host 测试](tests/host.rs)。|
+|调度|通过 Worker::new 显式创建单个工作线程，所有语言共享预算。任务响应 Cancellation，take_rescan 返回积压或抢占标记。HotCache::insert_with 先预留再构建，reclaim 清掉缓存持有的引用。Budget 的 in_use、peak、denials 只计租约。|
+|磁盘配额|每项目默认 100,000,000 字节 SQLite 主库页。宿主将专用缓存目录集合和 GLOBAL_BYTES 传入 trim_caches，按修改时间回收未加锁的旧索引，默认全局目标 1 GB。活动库、未知格式和源码不可作为清理目标。|
+|标准客户端|可选 `cli` 的 [protocol::serve](src/protocol.rs) 按 describe 声明能力，映射七个标准操作。hover 使用 detail 纯文本，缺失时使用 name。实验性 hyper/candidates 需双端协商，serve_with_routes 可额外注入静态路由查询。结果由 Desktop 聚合。|
+|终端客户端|[cli::run_with_index](src/cli.rs) 接受已授权的根、已绑定句柄和宿主索引函数。Core 自带二进制只演示夹具，不解释实际工程。|
 
 ## 验证
 
@@ -42,6 +54,7 @@ cargo test --workspace --locked --offline --no-default-features
 cargo test --workspace --locked --offline --all-features
 cargo build --release --locked --offline --all-features --bins --examples
 cargo run --release --locked --offline --all-features --example measure
+cargo run --release --locked --offline --all-features --example pipeline
 ```
 
-Windows 在上述构建后执行 `./examples/measure.ps1` 可采集三轮数据。[验收口径](docs/acceptance.md)与[当前缺口](docs/README.md)见交接文档。尚未发布 crate。
+Windows 在上述构建后执行 `./examples/measure.ps1` 和 `./examples/private.ps1` 可分别采集三轮夹具及磁盘基准数据。查看[第三方依赖声明](THIRD_PARTY.md)。[验收口径](docs/acceptance.md)与[当前缺口](docs/README.md)见交接文档。尚未发布 crate。

@@ -95,3 +95,53 @@ CLI 2,245,632 字节，示例 2,046,976 字节，均未压缩。驱动 PeakWorki
 - 内存宿主不打开真实项目路径，符号链接、真实 Worktree 和系统监听恢复未验证。仅注入显式依赖。事件丢失需宿主校准。队列验证 10 万次入队，抢占依赖任务配合。尚未提供完整常驻工作线程和全局缓存淘汰。
 - SQLite 是独立逻辑存储。MemoryHost.submit 返回 Unavailable，宿主需绑定持久层。缺少跨文件反向失效、跨版本迁移实测、锁冲突注入及磁盘配额回收。损坏恢复隔离旧文件后需重新索引。Tree-sitter 输入和时间受限，未测全量 AST 内存上限。
 - 进程只提供夹具定义查询。未支持的请求返回 unsupported 或协议错误。缺少其他操作的通用 LSP 映射、协商候选和真实工程 CLI。未运行 Linux、macOS、远端 CI、消费者编译及 G1–G3 联调。四方应在各自仓库回报同一 SHA 的验证结果后再决定冻结。
+
+## 7. Core 运行时交接回执
+
+推荐 Java、Web、Rust、Desktop 使用 [Hok1/hyper-lsp-core 的完整代码提交](https://github.com/Hok1/hyper-lsp-core/commit/c3364269ae39f4f2d31e91491e23af947de7364d)。分支 main，crate 0.1.0，H1 草案，无其他仓依赖。已推送，未发布。第 6 节是首轮历史记录，本节取代其接入说明与待办。四方尚需各自在真实依赖图中确认，再共同冻结。
+
+```toml
+[dependencies]
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "c3364269ae39f4f2d31e91491e23af947de7364d", default-features = false }
+```
+
+[嵌入与功能选择](../README.md) · [变更与回滚](../CHANGELOG.md) · [依赖声明](../THIRD_PARTY.md) · [事件和取消](../tests/runtime.rs) · [隔离与索引](../tests/index.rs)。Cargo.lock 已提交，SHA-256 为 `C3FB2EDDF909174F2E2593DD93852AEA4CF138F43CC0023250E0BD714C39823A`。未修改 H1 文档、样例、已有 trait 签名或共享 JSON 字段。新增 disk、索引宿主绑定、按需启动的单工作线程、符号召回、缓存租约计数及标准协议适配。功能为累加启用。SQLite 由 Core 统一链接。
+
+### 可复现验证
+
+Windows 10.0.26300 x86_64 MSVC，Intel i5-12500H，Rust / Cargo 1.97.1，rustfmt 1.9.0，Clippy 0.1.97。先 fetch 锁定的依赖，再执行如下命令。PowerShell 中的配置循环两个分支均通过。最小配置 18 项集成测试，完整配置 39 项，其中 H1 8、宿主 7、索引 11、进程 7、调度及解析 6。无独立单元或文档测试。MSVC 生成导入库时打印链接信息，Clippy 未报错。
+
+```powershell
+cargo fetch --locked
+cargo fmt --all -- --check
+foreach ($flag in '--no-default-features','--all-features') {
+    cargo clippy --workspace --locked --offline --all-targets $flag -- -D warnings
+    cargo test --workspace --locked --offline $flag -q
+    cargo build --release --offline --locked $flag
+}
+cargo build --release --offline --locked --all-features --examples
+cargo run --offline --locked --example minimal_host -q
+cargo doc --no-deps --offline --all-features --locked
+./examples/measure.ps1
+./examples/private.ps1
+```
+
+- [锁定代码的 CI](https://github.com/Hok1/hyper-lsp-core/actions/runs/51485875042) 对每个平台分别构建最小与完整功能，完整配置上传 JSONL 报告。远端排队、取消或未获取 runner 都不能计作通过。
+- 独立消费工程使用上方 git rev 拉取，再执行 cargo run --release --locked --offline。将 [consumer.rs](probes/consumer.rs) 作为该工程的 src/main.rs 即可复现。三轮均验证 H1 定义、空结果、过期、取消，以及同路径两工作区、30 个未保存覆盖、1 万路径的 2 万次模拟重复变更和订阅溢出重订阅。提交耗时 16.082–17.563 ms，重校准 13.136–15.908 ms，末次 revision 72。[原始记录](consumer.jsonl)
+- 从 git archive 导出 9ddad1f0f6ba7deb8c03dcae96c9c5867a91c475，在隔离目录构建旧版 SQLite 写入器。写入夹具中唯一 Api.run 符号后用新版打开同一缓存两次，每次保留 revision 1 和唯一正确目标。旧读快照、写锁冲突、取消、损坏恢复、拒绝更新格式、超额回滚及保留活动缓存另有集成测试。
+- [fixtures.json](fixtures.json) 的定义预期为 Api.java 第 0 行 [21,24)。库与 CLI 逐字段比对，stdio 比对 URI 和区间。独立正例总数 1、正确 1、错跳 0、漏查 0。重复查询不增加独立样本。标准客户端只返回确定目标。重载、候选、缺失依赖和不完整索引另测，不计入语言准确率。
+
+### 性能与边界
+
+[磁盘基准](../examples/pipeline.rs)每轮独立生成 1 万个小型 JSON 文件，逐文件通过授权根读取并用 Tree-sitter 解析。每个文件一个合成符号，按 500 个文件一批提交 SQLite。新库计时含目录清单、读取、解析、写库和关闭，不包含生成工程，未清空 OS 页缓存。重开校准比较持久清单中的路径、大小和修改时间。另测逐文件全文复核。各组数值单位为毫秒，私有工作集为十进制 MB。
+
+|轮次|千文件新库|万文件新库|万文件校准|万文件全文复核|保存一个文件|符号首批 P95|私有工作集峰值|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|1|193.965|2213.396|78.696|1220.230|13.817|2.983|4.096|
+|2|212.987|1684.618|79.908|1422.040|16.558|2.550|4.112|
+|3|320.274|1850.446|74.274|1331.156|14.952|3.373|4.071|
+
+- [磁盘原始数据](pipeline.jsonl)含每次采样的相对毫秒和私有工作集字节。Windows 64 位 GetProcessMemoryInfo，采样等待 25 ms，三轮分别 361、368、367 次，最长观测间隔 78、61、83 ms。第 3 轮一次间隔超出 80 ms 建议。全程中位数 0.852、0.713、0.958 MB，含生成和清理，不能代表常态导航或退出残留。驱动进程包含 Core，没有正式语言进程或 Desktop 基线。
+- 每轮 4 组符号查询各 5 次，验证首位精确命中和无结果。万文件 SQLite 主库 6,606,848 字节。[另测内存夹具](fixture-final.jsonl)每轮 1 万次定义查询，P95 为 2.5、4.6、2.8 微秒。此文件中的峰值是总工作集，不与私有工作集合并。Windows release CLI 未压缩 2,483,200 字节，最小示例 2,256,896 字节。CLI SHA-256 为 `9D7C067ADB8289AABAC33BA215C821AB3D8B4DE0962B68C74E8711F74A7768B7`。
+- 合成负载满足千文件 3 秒、万文件 20 秒、无变化校准 1 秒、保存 500 ms 和符号首批 100 ms 的数值目标。全文复核每轮均超过 1 秒。时间戳和长度可能相同，清单只能安排任务，不能证明内容相同。真实项目、冷磁盘、安装包增量、真实工作树切换、各语言语义准确率、Desktop 总内存和退出残留仍需在对应仓验证。
+- 外部依赖只允许显式授权的定义类读取。索引缺失、语法错误或未合并的本会话覆盖会使符号页返回 partial。传递失效依赖语言仓交付指向文件 URI 的关系。超额、锁冲突或取消不发布半份变更。主库页上限不包括 WAL、临时文件与隔离副本。全局回收由宿主对专用目录调用。取消和解析时限依赖协作检查，不能强制中断任意语言回调。

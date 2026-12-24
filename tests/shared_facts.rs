@@ -799,3 +799,39 @@ fn legacy_host_inventory_stays_base_only_and_stale_batches_add_no_private_uris()
     assert!(h.list().is_empty());
     assert_eq!(rt.session("a").unwrap().handle().list(), [FILE]);
 }
+
+#[test]
+fn one_budget_can_reclaim_idle_facts_across_worktrees_but_never_pinned_readers() {
+    let budget = Arc::new(Budget::new(512));
+    let a = Runtime::new("W/tree-a/grant", "file:///fixture/", budget.clone()).unwrap();
+    let b = Runtime::new("W/tree-b/grant", "file:///fixture/", budget.clone()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    for (rt, text) in [(&a, "first"), (&b, "second")] {
+        rt.apply(&[saved(text)]).unwrap();
+        for provider in ["p", "q"] {
+            let n = calls.clone();
+            rt.install(key(provider), 512, move |_, source, _| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("{provider}/{source}").into_bytes())
+            })
+            .unwrap();
+        }
+    }
+    let left = a.session("same").unwrap();
+    let right = b.session("same").unwrap();
+    let p = left.view(&key("p"), FILE).unwrap();
+    let q = right.view(&key("q"), FILE).unwrap();
+    let pinned = left.facts(&p, &Cancellation::default()).unwrap();
+    assert_eq!(read(&right, &q), Err(Error::BudgetExceeded));
+    assert_eq!(read(&right, &p), Err(Error::Denied));
+    assert_eq!(pinned.as_slice(), b"p/first");
+    drop(pinned);
+    // With only local eviction, B remains blocked until A disconnects.
+    assert_eq!(read(&right, &q).unwrap(), b"q/second");
+    assert_eq!(read(&left, &p).unwrap(), b"p/first");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(budget.peak(), 512);
+    drop(left);
+    drop(right);
+    assert_eq!(budget.in_use(), 0);
+}

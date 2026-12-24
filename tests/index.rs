@@ -387,3 +387,43 @@ fn bound_queries_suppress_shadowed_disk_symbols_for_only_the_editing_session() {
     drop(host);
     std::fs::remove_dir_all(dir).unwrap()
 }
+
+#[test]
+fn global_quota_counts_protected_files_but_reclaims_other_idle_worktrees() {
+    use hyper_lsp_core::index::trim_caches;
+    let root = std::env::temp_dir().join(format!("hyper-aggregate-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let foreign = root.join("foreign");
+    let active = root.join("active");
+    let idle = root.join("idle");
+    let orphan = root.join("orphan");
+    std::fs::create_dir(&foreign).unwrap();
+    std::fs::create_dir(&orphan).unwrap();
+    for dir in [&foreign, &orphan] {
+        std::fs::write(dir.join(".hyper-v1.lock"), b"").unwrap();
+    }
+    let db = foreign.join("index-v1.sqlite");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=99")
+        .unwrap();
+    let unknown = std::fs::read(&db).unwrap();
+    let isolated = orphan.join("index-v1.sqlite-journal");
+    std::fs::write(&isolated, b"no verified owner").unwrap();
+    let live = Index::open(&active, "a").unwrap();
+    drop(Index::open(&idle, "b").unwrap());
+    let quarantined = idle.join("index-v1.sqlite.bad");
+    std::fs::write(&quarantined, b"quarantine").unwrap();
+    let dirs = [foreign, active.clone(), idle.clone(), orphan, idle.clone()];
+    assert_eq!(trim_caches(&dirs, 0), Err(Error::BudgetExceeded));
+    assert!(!idle.join("index-v1.sqlite").exists());
+    assert!(active.join("index-v1.sqlite").exists());
+    assert_eq!(std::fs::read(&db).unwrap(), unknown);
+    assert_eq!(std::fs::read(&isolated).unwrap(), b"no verified owner");
+    assert_eq!(std::fs::read(&quarantined).unwrap(), b"quarantine");
+    drop(live);
+    let protected = (unknown.len() + b"no verified owner".len() + b"quarantine".len()) as u64;
+    assert_eq!(trim_caches(&dirs, protected), Ok(protected));
+    assert!(!active.join("index-v1.sqlite").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

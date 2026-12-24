@@ -1,4 +1,8 @@
 //! In-process, file-local analysis for a single trusted workspace grant.
+#[cfg(all(windows, feature = "sqlite"))]
+pub use crate::index::store::CacheStats;
+#[cfg(all(windows, feature = "sqlite"))]
+use crate::index::store::{Store, digest as source_digest};
 use crate::{Budget, Cancellation, Change, Error, HostServices, Lease, MemoryHost, Result};
 use std::{
     collections::BTreeMap,
@@ -51,6 +55,10 @@ struct Attachment {
 type Key = (String, String, Option<String>);
 #[derive(Default)]
 struct State {
+    #[cfg(all(windows, feature = "sqlite"))]
+    store: Option<Store>,
+    #[cfg(all(windows, feature = "sqlite"))]
+    disabled: Option<Error>,
     clock: u64,
     revision: u64,
     revoked: bool,
@@ -60,6 +68,19 @@ struct State {
 }
 
 impl State {
+    // Never serve an old disk answer after a committed authority change.
+    // Keep applying the memory event even if durable eviction is blocked.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn purge(&mut self, action: impl FnOnce(&mut Store) -> Result<()>) {
+        if let Some(store) = self.store.as_mut()
+            && let Err(error) = action(store)
+        {
+            store.fence();
+            self.disabled = Some(error);
+            self.store = None;
+        }
+    }
+
     fn advance_all(&mut self) {
         self.revision += 1;
         for attachment in self.sessions.values_mut() {
@@ -130,12 +151,56 @@ impl Runtime {
             ready: Arc::default(),
         })
     }
+    /// Open a private per-grant cache. The host must authorize all sources anew.
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn open_cached(
+        scope: &str,
+        root: &str,
+        budget: Arc<Budget>,
+        dir: &std::path::Path,
+        disk_bytes: u64,
+    ) -> Result<Self> {
+        let rt = Self::new(scope, root, budget)?;
+        let mut state = rt.state.lock().unwrap();
+        match Store::open(dir, scope, root, &rt.budget, disk_bytes) {
+            Ok(store) => state.store = Some(store),
+            Err(e @ (Error::Invalid | Error::Unavailable)) => state.disabled = Some(e),
+            Err(e) => return Err(e),
+        }
+        drop(state);
+        Ok(rt)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn cache_stats(&self) -> Result<CacheStats> {
+        let state = self.state.lock().unwrap();
+        if let Some(error) = state.disabled.clone() {
+            return Ok(CacheStats {
+                last_error: Some(error),
+                ..Default::default()
+            });
+        }
+        state.store.as_ref().ok_or(Error::Unavailable)?.stats()
+    }
     pub fn scope(&self) -> &str {
         &self.scope
     }
     /// Permanently deny future reads and writes. Already delivered bytes cannot be recalled.
     pub fn revoke(&self) {
+        let _ = self.try_revoke();
+    }
+    /// Revocation always takes effect. Report any failure to clear physical rows.
+    pub fn try_revoke(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
+        #[cfg(all(windows, feature = "sqlite"))]
+        let outcome = if let Some(mut store) = state.store.take() {
+            let result = store.retire();
+            state.disabled = result.clone().err();
+            result
+        } else {
+            state.disabled.clone().map_or(Ok(()), Err)
+        };
+        #[cfg(not(all(windows, feature = "sqlite")))]
+        let outcome = Ok(());
         state.revoked = true;
         state.revision = u64::MAX;
         state.slots.clear();
@@ -147,6 +212,7 @@ impl Runtime {
         }]);
         drop(state);
         drop(analyzers);
+        outcome
     }
     /// The language supplies affected file URIs for changes outside the file.
     pub fn invalidate(&self, id: &Analysis, uris: &[&str]) -> Result<()> {
@@ -162,6 +228,8 @@ impl Runtime {
         for uri in uris {
             self.host.check(uri)?;
         }
+        #[cfg(all(windows, feature = "sqlite"))]
+        state.purge(|store| store.invalidate(&id.provider, uris));
         state.advance_all();
         for uri in uris {
             state
@@ -189,9 +257,40 @@ impl Runtime {
                 return Err(Error::Denied);
             }
         }
-        let applied = self
-            .host
-            .apply_tracked(changes, |uri| state.forget(uri, None))?;
+        let applied = self.host.apply_tracked(changes, |_base, delta| {
+            // First confirmation of a saved source must preserve its warm row.
+            // Renames replace the target even when the bytes compare equal.
+            let mut removed = Vec::new();
+            for change in changes {
+                match change {
+                    Change::Deleted { uri } => removed.push(uri.as_str()),
+                    Change::Renamed { old, uri } if old != uri => {
+                        removed.extend([old.as_str(), uri.as_str()])
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(all(windows, feature = "sqlite"))]
+            state.purge(|store| {
+                let explicit = removed.len();
+                removed.extend(
+                    delta
+                        .keys()
+                        .filter(|u| _base.contains_key(*u))
+                        .map(String::as_str),
+                );
+                let outcome = store.forget_files(&removed);
+                removed.truncate(explicit);
+                outcome
+            });
+            for uri in removed {
+                state.forget(uri, None);
+            }
+            for uri in delta.keys() {
+                state.forget(uri, None);
+            }
+            Ok(())
+        })?;
         if applied.pending {
             state.advance_all();
         } else if changes
@@ -372,6 +471,8 @@ impl Session {
         let snap = self.rt.host.read(&self.id, &view.key.1)?;
         let analyzer = state.analyzers[&view.key.0].clone();
         let mut lease = state.reserve(&self.rt.budget, analyzer.bytes)?;
+        #[cfg(all(windows, feature = "sqlite"))]
+        let persistent = view.key.2.is_none() && state.store.is_some();
         state.slots.get_mut(&view.key).unwrap().owner = Some(owner);
         drop(state);
 
@@ -381,7 +482,28 @@ impl Session {
         // (MemoryHost::apply_tracked) and unforgeable slot generations.
         let mut digest = DefaultHasher::new();
         snap.text.hash(&mut digest);
+        #[cfg(all(windows, feature = "sqlite"))]
+        let mut pending = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(all(windows, feature = "sqlite"))]
+            if persistent {
+                let source = source_digest(snap.text.as_bytes())?;
+                let mut state = self.rt.state.lock().unwrap();
+                self.check(view, &state)?;
+                if cancel.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let store = state.store.as_mut().ok_or(Error::Unavailable)?;
+                if let Some(data) = store.load(
+                    &analyzer.id,
+                    &view.key.1,
+                    &source,
+                    analyzer.bytes.saturating_sub(std::mem::size_of::<Facts>()),
+                ) {
+                    return Ok(data);
+                }
+                pending = Some(source);
+            }
             (analyzer.extract)(&view.key.1, &snap.text, cancel)
         }));
 
@@ -402,6 +524,16 @@ impl Session {
                 .checked_add(std::mem::size_of::<Facts>())
                 .ok_or(Error::BudgetExceeded)?,
         )?;
+        #[cfg(all(windows, feature = "sqlite"))]
+        if let Some(source) = pending {
+            let store = state.store.as_mut().ok_or(Error::Unavailable)?;
+            if let Err(e) = store.save(&analyzer.id, &view.key.1, &source, &data, cancel) {
+                if e == Error::Cancelled {
+                    return Err(e);
+                }
+                store.record(e);
+            }
+        }
         let facts = Arc::new(Facts {
             fingerprint: digest.finish(),
             data,

@@ -1,5 +1,11 @@
 # API 变更记录
 
+## 0.1.1
+
+- 新增 shared::Runtime、会话内可见文件枚举、分提供者文件事实、在途合并、资源租约与读权限检查。保留 H1、Hosted 和 CLI 接口。
+- Windows x64 启用 sqlite 可选用 open_cached、cache_stats 和 try_revoke。授权代次和独立缓存目录要求见[迁移说明](docs/persisted-facts.md)。旧缓存不自动导入。
+- GitHub Release 提供源 crate、Windows x64 夹具 CLI、SHA-256 清单及来源证明。没有发布到 crates.io。
+
 ## 0.1.0 开发版
 
 - 首次实现 H1 草案 Rust 接口。[公共类型与 LanguageProvider](src/lib.rs)、[HostServices 与逻辑记录](src/host.rs)、[假 Provider](src/conformance.rs)。包名 hyper-lsp-core，导入路径 hyper_lsp_core。

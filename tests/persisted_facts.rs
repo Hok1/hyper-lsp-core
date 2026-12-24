@@ -92,3 +92,497 @@ fn restart_requires_authorized_text_and_only_extracts_changed_files() {
         assert_eq!(rt.cache_stats().unwrap().hits, stats.hits);
     }
 }
+
+#[test]
+fn dependency_invalidation_is_durable_and_provider_local() {
+    let dir = CacheDir::new();
+    let p = key("java");
+    let q = key("web");
+    let pc = Arc::new(AtomicUsize::new(0));
+    let qc = Arc::new(AtomicUsize::new(0));
+    for step in 0..5 {
+        let rt = dir.open();
+        let mut spec = p.clone();
+        if step >= 1 {
+            spec.version = 2;
+        }
+        if step >= 2 {
+            spec.config = "release".into();
+        }
+        install(&rt, spec.clone(), &pc);
+        install(&rt, q.clone(), &qc);
+        rt.apply(&[save(X, "alpha beta")]).unwrap();
+        let s = rt.session("a").unwrap();
+        assert_eq!(
+            read(&s, &spec, X).unwrap(),
+            format!("java/{}/{}:alpha", spec.config, spec.version)
+        );
+        assert_eq!(read(&s, &q, X).unwrap(), "web/debug/1:alpha");
+        if step == 2 {
+            rt.invalidate(&spec, &[X]).unwrap();
+        }
+        assert_eq!(pc.load(Ordering::SeqCst), (step + 1).min(4));
+        assert_eq!(qc.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn revoked_and_private_facts_do_not_survive_reopening() {
+    let dir = CacheDir::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("p");
+    {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        let a = rt.session("a").unwrap();
+        rt.apply(&[save(X, "alpha private-source-marker")]).unwrap();
+        read(&a, &p, X).unwrap();
+        rt.apply(&[Change::Edit {
+            session: "a".into(),
+            document: Document {
+                uri: X.into(),
+                version: 2,
+            },
+            text: "SECRET-OVERLAY scratch".into(),
+        }])
+        .unwrap();
+        assert_eq!(read(&a, &p, X).unwrap(), "p/debug/1:SECRET-OVERLAY");
+        assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    }
+    for entry in std::fs::read_dir(&dir.0).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        for marker in ["SECRET-OVERLAY", "private-source-marker"] {
+            assert!(!bytes.windows(marker.len()).any(|b| b == marker.as_bytes()));
+        }
+    }
+    {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        let s = rt.session("a").unwrap();
+        rt.apply(&[save(X, "alpha private-source-marker")]).unwrap();
+        assert_eq!(read(&s, &p, X).unwrap(), "p/debug/1:alpha");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        rt.try_revoke().unwrap();
+        assert_eq!(read(&s, &p, X), Err(Error::Denied));
+    }
+    assert!(matches!(
+        Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(2_000_000)), &dir.0, DISK),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn rename_and_delete_purge_both_locations_without_exposing_a_failed_batch() {
+    let dir = CacheDir::new();
+    let n = Arc::new(AtomicUsize::new(0));
+    let p = key("p");
+    for round in 0..3 {
+        let rt = dir.open();
+        install(&rt, p.clone(), &n);
+        let s = rt.session("a").unwrap();
+        rt.apply(&[save(X, "same bytes"), save(Y, "same bytes")])
+            .unwrap();
+        for uri in [X, Y] {
+            read(&s, &p, uri).unwrap();
+        }
+        if round == 0 {
+            assert_eq!(
+                rt.apply(&[
+                    Change::Deleted { uri: X.into() },
+                    save("file:///outside", "x")
+                ]),
+                Err(Error::Denied)
+            );
+        } else if round == 1 {
+            assert_eq!(n.load(Ordering::SeqCst), 2);
+            rt.apply(&[Change::Renamed {
+                old: X.into(),
+                uri: Y.into(),
+            }])
+            .unwrap();
+            assert_eq!(read(&s, &p, X), Err(Error::Missing));
+            read(&s, &p, Y).unwrap();
+            assert_eq!(n.load(Ordering::SeqCst), 3);
+            rt.apply(&[Change::Deleted { uri: Y.into() }]).unwrap();
+        }
+    }
+    assert_eq!(n.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn unknown_and_corrupt_databases_degrade_visibly_without_rewriting_files() {
+    for corrupt in [false, true] {
+        let dir = CacheDir::new();
+        let file = dir.0.join("index-v1.sqlite");
+        if corrupt {
+            std::fs::write(&file, b"invalid sqlite data").unwrap();
+        } else {
+            let conn = rusqlite::Connection::open(&file).unwrap();
+            conn.execute_batch("PRAGMA user_version=99;").unwrap();
+        }
+        let before = std::fs::read(&file).unwrap();
+        let rt = dir.open();
+        let stats = rt.cache_stats().unwrap();
+        assert_eq!(
+            stats.last_error,
+            Some(if corrupt {
+                Error::Unavailable
+            } else {
+                Error::Invalid
+            })
+        );
+        assert_eq!(stats.reserved_bytes, 0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        install(&rt, key("p"), &calls);
+        rt.apply(&[save(X, "ok syntax")]).unwrap();
+        assert_eq!(
+            read(&rt.session("a").unwrap(), &key("p"), X).unwrap(),
+            "p/debug/1:ok"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(rt.cache_stats().unwrap().writes, 0);
+        assert_eq!(std::fs::read(file).unwrap(), before);
+    }
+}
+
+#[test]
+fn locked_revoke_cannot_reuse_the_retired_directory() {
+    let dir = CacheDir::new();
+    let n = Arc::new(AtomicUsize::new(0));
+    let rt = dir.open();
+    install(&rt, key("p"), &n);
+    rt.apply(&[save(X, "old file")]).unwrap();
+    let a = rt.session("a").unwrap();
+    let view = a.view(&key("p"), X).unwrap();
+    read(&a, &key("p"), X).unwrap();
+    let writer = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(rt.try_revoke(), Err(Error::Unavailable));
+    assert!(matches!(
+        a.facts(&view, &Cancellation::default()),
+        Err(Error::Denied)
+    ));
+    assert!(rt.cache_stats().unwrap().last_error.is_some());
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop(writer);
+    drop(a);
+    drop(rt);
+    assert!(matches!(
+        Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(2_000_000)), &dir.0, DISK),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn a_corrupt_row_cannot_bind_a_different_input_to_old_facts() {
+    let dir = CacheDir::new();
+    let n = Arc::new(AtomicUsize::new(0));
+    let p = key("p");
+    {
+        let rt = dir.open();
+        install(&rt, p.clone(), &n);
+        rt.apply(&[save(X, "first file"), save(Y, "other file")])
+            .unwrap();
+        let s = rt.session("a").unwrap();
+        for uri in [X, Y] {
+            read(&s, &p, uri).unwrap();
+        }
+    }
+    // Fault injection: a valid blob and its checksum now refer to the wrong input.
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    db.execute("UPDATE shared_facts_v1 SET source=(SELECT source FROM shared_facts_v1 WHERE uri=?1) WHERE uri=?2",[Y,X]).unwrap();
+    drop(db);
+    let rt = dir.open();
+    install(&rt, p.clone(), &n);
+    rt.apply(&[save(X, "other file")]).unwrap();
+    assert_eq!(
+        read(&rt.session("a").unwrap(), &p, X).unwrap(),
+        "p/debug/1:other"
+    );
+    assert_eq!(rt.cache_stats().unwrap().last_error, Some(Error::Invalid));
+    assert_eq!(n.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn disk_pressure_keeps_live_facts_and_bounds_cache_leases() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(1_000_000));
+    assert!(matches!(
+        Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(128)), &dir.0, DISK),
+        Err(Error::BudgetExceeded)
+    ));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 524288).unwrap();
+    let p = key("p");
+    rt.install(p.clone(), 300000, |_, _, _| Ok(vec![1; 210000]))
+        .unwrap();
+    rt.apply(&[save(X, "one file")]).unwrap();
+    let s = rt.session("a").unwrap();
+    let v = s.view(&p, X).unwrap();
+    let f = s.facts(&v, &Cancellation::default()).unwrap();
+    assert_eq!(f.as_slice().len(), 210000);
+    let stats = rt.cache_stats().unwrap();
+    println!("sqlite {stats:?} lease_peak={}", budget.peak());
+    assert!(stats.database_bytes <= stats.database_limit && stats.database_limit <= 524288);
+    assert!(stats.page_cache_bytes > 0 && stats.page_cache_bytes <= stats.reserved_bytes);
+    assert_eq!(stats.writes, 0);
+    assert_eq!(stats.last_error, Some(Error::BudgetExceeded));
+    drop(f);
+    drop(s);
+    assert_eq!(budget.in_use(), stats.reserved_bytes);
+    drop(rt);
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn scope_worktree_root_and_writer_are_checked_before_reuse() {
+    let dir = CacheDir::new();
+    let open = |scope, root| {
+        Runtime::open_cached(scope, root, Arc::new(Budget::new(2_000_000)), &dir.0, DISK)
+    };
+    let rt = dir.open();
+    assert!(matches!(open(SCOPE, ROOT), Err(Error::Conflict)));
+    drop(rt);
+    for (scope, root) in [
+        ("W1/tree2/grant1", ROOT),
+        ("W1/tree1/grant2", ROOT),
+        (SCOPE, "file:///other/"),
+    ] {
+        assert!(matches!(open(scope, root), Err(Error::Denied)));
+    }
+    let rt = dir.open();
+    assert!(rt.cache_stats().unwrap().last_error.is_none());
+}
+
+#[test]
+fn late_results_are_neither_published_nor_written() {
+    use std::sync::Barrier;
+    for action in ["save", "close", "cancel", "revoke", "config", "invalidate"] {
+        let dir = CacheDir::new();
+        let rt = dir.open();
+        let p = key("p");
+        let gate = Arc::new(Barrier::new(2));
+        let peer = gate.clone();
+        rt.install(p.clone(), 4096, move |_, _, _| {
+            peer.wait();
+            peer.wait();
+            Ok(b"late".to_vec())
+        })
+        .unwrap();
+        rt.apply(&[save(X, "old file")]).unwrap();
+        let a = rt.session("a").unwrap();
+        let view = a.view(&p, X).unwrap();
+        let c = Cancellation::default();
+        std::thread::scope(|group| {
+            let job = group.spawn(|| a.facts(&view, &c).err());
+            gate.wait();
+            let expected = match action {
+                "save" => {
+                    rt.apply(&[save(X, "new file")]).unwrap();
+                    Error::Stale
+                }
+                "close" => {
+                    rt.apply(&[Change::Close {
+                        session: "a".into(),
+                        uri: X.into(),
+                    }])
+                    .unwrap();
+                    Error::Stale
+                }
+                "cancel" => {
+                    c.cancel();
+                    Error::Cancelled
+                }
+                "revoke" => {
+                    rt.try_revoke().unwrap();
+                    Error::Denied
+                }
+                "config" => {
+                    rt.install(p.clone(), 4096, |_, _, _| Ok(vec![2])).unwrap();
+                    Error::Stale
+                }
+                _ => {
+                    rt.invalidate(&p, &[X]).unwrap();
+                    Error::Stale
+                }
+            };
+            gate.wait();
+            assert_eq!(job.join().unwrap(), Some(expected));
+        });
+        drop(a);
+        drop(rt);
+        let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM shared_facts_v1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "{action}");
+    }
+}
+
+#[test]
+fn blocked_dependency_purge_falls_back_to_memory_and_fences_stale_rows() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let n = Arc::new(AtomicUsize::new(0));
+    let p = key("p");
+    install(&rt, p.clone(), &n);
+    rt.apply(&[save(X, "alpha file")]).unwrap();
+    let a = rt.session("a").unwrap();
+    read(&a, &p, X).unwrap();
+    let old = a.view(&p, X).unwrap();
+    let writer = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    rt.invalidate(&p, &[X]).unwrap();
+    assert_eq!(read(&a, &p, X).unwrap(), "p/debug/1:alpha");
+    assert!(matches!(
+        a.facts(&old, &Cancellation::default()),
+        Err(Error::Stale)
+    ));
+    assert_eq!(n.load(Ordering::SeqCst), 2);
+    let stats = rt.cache_stats().unwrap();
+    assert_eq!(stats.last_error, Some(Error::Unavailable));
+    assert_eq!(stats.reserved_bytes, 0);
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop(writer);
+    drop(a);
+    drop(rt);
+    assert!(matches!(
+        Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(2_000_000)), &dir.0, DISK),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn legacy_index_is_not_a_file_facts_cache() {
+    let dir = CacheDir::new();
+    drop(index::Index::open(&dir.0, SCOPE).unwrap());
+    let path = dir.0.join("index-v1.sqlite");
+    let before = std::fs::read(&path).unwrap();
+    let rt = dir.open();
+    let stats = rt.cache_stats().unwrap();
+    assert_eq!(stats.reserved_bytes, 0);
+    assert_eq!(stats.last_error, Some(Error::Invalid));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[cfg(feature = "parser")]
+#[test]
+fn real_parser_across_three_processes() {
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+    const PHASE: &str = "HYPER_CORE_INTERNAL_RESTART_PHASE";
+    let Ok(phase) = std::env::var(PHASE) else {
+        let dir = CacheDir::new();
+        for phase in ["cold", "restart", "changed"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "real_parser_across_three_processes",
+                    "--nocapture",
+                ])
+                .current_dir(&dir.0)
+                .env(PHASE, phase)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("parses="),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            println!("{stdout}");
+        }
+        return;
+    };
+    let (source, kind, expected) = match phase.as_str() {
+        "cold" => ("[1]", "array", 2),
+        "restart" => ("[1]", "array", 0),
+        "changed" => ("{ }", "object", 1),
+        _ => panic!("invalid child phase"),
+    };
+    let start = Instant::now();
+    let rt = Runtime::open_cached(
+        SCOPE,
+        ROOT,
+        Arc::new(Budget::new(2_000_000)),
+        &std::env::current_dir().unwrap(),
+        DISK,
+    )
+    .unwrap();
+    let open = start.elapsed();
+    let id = key("json");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    rt.install(id.clone(), 64 * 1024, move |_, text, c| {
+        n.fetch_add(1, Ordering::SeqCst);
+        let (kind, complete) = parser::parse(
+            &tree_sitter_json::LANGUAGE.into(),
+            text,
+            1024,
+            Duration::from_secs(1),
+            c,
+            |root| root.named_child(0).unwrap().kind().as_bytes().to_vec(),
+        )?;
+        if !complete {
+            return Err(Error::Invalid);
+        }
+        Ok(kind)
+    })
+    .unwrap();
+    let a = rt.session("a").unwrap();
+    let b = rt.session("b").unwrap();
+    rt.apply(&[save(X, source), save(Y, "true")]).unwrap();
+    let query = Instant::now();
+    assert_eq!(read(&a, &id, X).unwrap(), kind);
+    assert_eq!(read(&a, &id, Y).unwrap(), "true");
+    let first = query.elapsed();
+    let warm = Instant::now();
+    assert_eq!(read(&b, &id, X).unwrap(), kind);
+    assert_eq!(read(&b, &id, Y).unwrap(), "true");
+    let second = warm.elapsed();
+    assert_eq!(calls.load(Ordering::SeqCst), expected);
+    println!(
+        "{phase}: parses={expected} open={open:?} first={first:?} warm={second:?} {:?}",
+        rt.cache_stats().unwrap()
+    );
+}
+
+#[test]
+fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
+    const CHILD: &str = "HYPER_CORE_ABRUPT_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let rt = Runtime::open_cached(
+            SCOPE,
+            ROOT,
+            Arc::new(Budget::new(2_000_000)),
+            &std::env::current_dir().unwrap(),
+            DISK,
+        )
+        .unwrap();
+        let p = key("p");
+        install(&rt, p.clone(), &Arc::new(AtomicUsize::new(0)));
+        rt.apply(&[save(X, "old file")]).unwrap();
+        let s = rt.session("a").unwrap();
+        read(&s, &p, X).unwrap();
+        assert_eq!(rt.cache_stats().unwrap().writes, 1);
+        std::process::exit(73);
+    }
+    let dir = CacheDir::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "abrupt_exit_after_committed_write_leaves_cache_untrusted",
+        ])
+        .env(CHILD, "1")
+        .current_dir(&dir.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    for _ in 0..2 {
+        assert!(matches!(
+            Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(2_000_000)), &dir.0, DISK),
+            Err(Error::Denied)
+        ));
+    }
+}

@@ -1,6 +1,6 @@
-# Windows x64 文件事实共享 · 一期本地候选
+# Windows x64 文件事实共享 · 内存入口
 
-基线为 dded0cb8，已发布 SDK ac5c76af 不含此模块。新增 [shared](../src/shared.rs) 默认可用，不依赖 sqlite、disk 或 parser。无新进程、持久索引、协议字段或 Cargo 依赖。以本文件所在候选提交为准，未发布前请使用协调者统一指定的本地提交。不要在一个依赖图中混用不同 Core 来源。
+基线为 dded0cb8，已发布 SDK ac5c76af 不含此模块。新增 [shared](../src/shared.rs) 默认可用，不依赖 sqlite、disk 或 parser。无新进程、持久索引、协议字段或 Cargo 依赖。0.1.1 包含该模块及[可选持久化](persisted-facts.md)。不要在一个依赖图中混用不同 Core 来源。
 
 ## 接入边界
 

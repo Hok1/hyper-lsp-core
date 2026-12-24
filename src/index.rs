@@ -449,3 +449,6 @@ impl ReadSnapshot<'_> {
         Ok(page)
     }
 }
+
+#[cfg(windows)]
+pub(crate) mod store;

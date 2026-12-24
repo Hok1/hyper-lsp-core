@@ -23,6 +23,8 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ inputs.tag }}
       RUN_ID: ${{ inputs.run_id }}
@@ -52,6 +54,10 @@ jobs:
           cd target/dist
           sha256sum -c SHA256SUMS
           cat manifest.json
+      - name: Attest checked release files
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/dist/*
       - name: Create new immutable version reference and release
         env:
           GH_TOKEN: ${{ github.token }}

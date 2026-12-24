@@ -354,7 +354,7 @@ impl HostServices for MemoryHost {
         })
     }
     fn apply(&self, changes: &[Change]) -> Result<Applied> {
-        self.apply_tracked(changes, |_| {})
+        self.apply_tracked(changes, |_, _| Ok(()))
     }
     fn release(&self, session: Option<&str>) {
         self.state
@@ -365,11 +365,14 @@ impl HostServices for MemoryHost {
     }
 }
 impl MemoryHost {
-    // Report only committed base changes. The callback must not re-enter the host.
+    // Run after validation, before publishing any changes. Never re-enter this host.
     pub(crate) fn apply_tracked(
         &self,
         changes: &[Change],
-        mut changed: impl FnMut(&str),
+        prepare: impl FnOnce(
+            &BTreeMap<String, Arc<str>>,
+            &BTreeMap<String, Option<Arc<str>>>,
+        ) -> Result<()>,
     ) -> Result<Applied> {
         let mut s = self.state.write().unwrap();
         for change in changes {
@@ -451,6 +454,7 @@ impl MemoryHost {
             }
         }
         delta.retain(|uri, text| s.base.get(uri) != text.as_ref());
+        prepare(&s.base, &delta)?;
         let dirty = !delta.is_empty();
         if dirty {
             let expected = s.revision;
@@ -475,7 +479,6 @@ impl MemoryHost {
                 )?;
             }
             for (uri, text) in delta {
-                changed(&uri);
                 match text {
                     Some(text) => {
                         s.base.insert(uri, text);

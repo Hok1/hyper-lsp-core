@@ -1,0 +1,19 @@
+[package]
+name = "hyper-lsp-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Shared runtime and H1 contracts for Hyper LSP"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = {version="0.37", features=["bundled"], optional=true}
+tree-sitter = {version="0.25",optional=true}
+
+[features]
+default=[]
+sqlite=["dep:rusqlite"]
+parser=["dep:tree-sitter"]
+cli=[]

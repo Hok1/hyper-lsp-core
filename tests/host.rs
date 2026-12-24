@@ -1,0 +1,93 @@
+use hyper_lsp_core::*;
+const U: &str = "file:///fixture/Caller.java";
+fn edit(session: &str, version: i64, text: &str) -> Change {
+    Change::Edit {
+        session: session.into(),
+        document: Document {
+            uri: U.into(),
+            version,
+        },
+        text: text.into(),
+    }
+}
+#[test]
+fn overlays_survive_disk_changes_and_close_independently() {
+    let (p, h) = conformance::fixture_host();
+    let before = h.read("S1", U).unwrap();
+    p.apply(&h, &[edit("S1", 2, "local"), edit("S2", 2, "other")])
+        .unwrap();
+    assert!(p.apply(&h, &[edit("S1", 1, "old")]).is_err());
+    assert!(p.apply(&h, &[edit("S1", 2, "conflict")]).is_err());
+    let mut r: Request =
+        serde_json::from_value(
+            serde_json::from_str::<serde_json::Value>(include_str!("../docs/fixtures.json"))
+                .unwrap()["request"]
+                .clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        collect(&p, &h, &r, &Cancellation::default()).status,
+        Status::Stale
+    );
+    r.document.as_mut().unwrap().version = 2;
+    assert!(
+        collect(&p, &h, &r, &Cancellation::default())
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        p.apply(
+            &h,
+            &[Change::Saved {
+                uri: U.into(),
+                text: "saved".into()
+            }]
+        )
+        .unwrap()
+        .revision,
+        8
+    );
+    assert_eq!(&*h.read("S1", U).unwrap().text, "local");
+    p.release(&h, Some("S1"), "close");
+    assert_eq!(&*h.read("S1", U).unwrap().text, "saved");
+    assert_eq!(&*h.read("S2", U).unwrap().text, "other");
+    assert!(before.text.starts_with("class Caller"));
+}
+#[test]
+fn scoped_attach_and_events() {
+    let (p, h) = conformance::fixture_host();
+    assert_eq!(p.describe().operations, [Operation::Definition]);
+    let other = p.attach("W1", serde_json::Value::Null, 1024).unwrap();
+    let events = h.subscribe().unwrap();
+    for uri in [
+        "file:///fixture/../x",
+        "file:///fixture/%2e%2e/x",
+        "file:///fixture2/x",
+        "file:///fixture/a%2Fb",
+    ] {
+        assert_eq!(h.read("S", uri).unwrap_err(), Error::Denied);
+    }
+    let new = "file:///fixture/A%20B.java";
+    let rename = Change::Renamed {
+        old: U.into(),
+        uri: new.into(),
+    };
+    p.apply(&h, &[rename.clone(), rename]).unwrap();
+    assert_eq!(events.recv().unwrap().revision, 8);
+    assert!(other.read("S", new).is_ok());
+    assert!(!other.list().contains(&U.to_string()));
+    p.apply(&h, &[Change::Deleted { uri: new.into() }]).unwrap();
+    assert!(other.read("S", new).is_err());
+    assert!(p.attach("W2", serde_json::Value::Null, 1024).is_err());
+}
+#[test]
+fn leases_are_shared_and_reclaimed() {
+    let (p, h) = conformance::fixture_host();
+    let second = p.attach("W1", serde_json::Value::Null, 1024).unwrap();
+    let lease = h.reserve(1024).unwrap();
+    assert!(second.reserve(1).is_err());
+    drop(lease);
+    assert!(second.reserve(1024).is_ok());
+    assert!(h.read_dependency("file:///sdk/other").is_err());
+    assert!(h.submit(7, &[], &Cancellation::default()).is_err());
+}

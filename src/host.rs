@@ -89,6 +89,9 @@ pub struct Lease {
     bytes: usize,
 }
 impl Budget {
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
     /// Explicit reservations only. Excludes process overhead and external allocators.
     pub fn in_use(&self) -> usize {
         self.capacity - self.available.load(Ordering::Acquire)
@@ -131,6 +134,14 @@ impl Budget {
             budget: self.available.clone(),
             bytes,
         })
+    }
+}
+impl Lease {
+    pub(crate) fn reduce_to(&mut self, bytes: usize) -> Result<()> {
+        let released = self.bytes.checked_sub(bytes).ok_or(Error::BudgetExceeded)?;
+        self.bytes = bytes;
+        self.budget.fetch_add(released, Ordering::Release);
+        Ok(())
     }
 }
 impl Drop for Lease {
@@ -204,7 +215,14 @@ impl MemoryHost {
         self.dependencies = grants;
         self
     }
-    fn check(&self, uri: &str) -> Result<()> {
+    pub(crate) fn has_overlay(&self, session: &str, uri: &str) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .overlays
+            .contains_key(&(session.into(), uri.into()))
+    }
+    pub(crate) fn check(&self, uri: &str) -> Result<()> {
         let path = uri.strip_prefix(&self.root).ok_or(Error::Denied)?;
         let lower = path.to_ascii_lowercase();
         if !self.root.ends_with('/')
@@ -312,6 +330,23 @@ impl HostServices for MemoryHost {
         })
     }
     fn apply(&self, changes: &[Change]) -> Result<Applied> {
+        self.apply_tracked(changes, |_| {})
+    }
+    fn release(&self, session: Option<&str>) {
+        self.state
+            .write()
+            .unwrap()
+            .overlays
+            .retain(|(id, _), _| session.is_some_and(|s| s != id))
+    }
+}
+impl MemoryHost {
+    // Report only committed base changes. The callback must not re-enter the host.
+    pub(crate) fn apply_tracked(
+        &self,
+        changes: &[Change],
+        mut changed: impl FnMut(&str),
+    ) -> Result<Applied> {
         let mut s = self.state.write().unwrap();
         for change in changes {
             match change {
@@ -416,6 +451,7 @@ impl HostServices for MemoryHost {
                 )?;
             }
             for (uri, text) in delta {
+                changed(&uri);
                 match text {
                     Some(text) => {
                         s.base.insert(uri, text);
@@ -436,13 +472,6 @@ impl HostServices for MemoryHost {
             s.listeners.retain(|tx| tx.try_send(event.clone()).is_ok())
         }
         Ok(event)
-    }
-    fn release(&self, session: Option<&str>) {
-        self.state
-            .write()
-            .unwrap()
-            .overlays
-            .retain(|(id, _), _| session.is_some_and(|s| s != id))
     }
 }
 #[cfg(feature = "disk")]

@@ -416,3 +416,4 @@ pub mod parser;
 #[cfg(feature = "cli")]
 pub mod protocol;
 pub mod scheduler;
+pub mod shared;

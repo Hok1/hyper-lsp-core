@@ -1,0 +1,65 @@
+# Windows x64 文件事实共享 · 一期本地候选
+
+基线为 dded0cb8，已发布 SDK ac5c76af 不含此模块。新增 [shared](../src/shared.rs) 默认可用，不依赖 sqlite、disk 或 parser。无新进程、持久索引、协议字段或 Cargo 依赖。以本文件所在候选提交为准，未发布前请使用协调者统一指定的本地提交。不要在一个依赖图中混用不同 Core 来源。
+
+## 接入边界
+
+- 授权拥有者为每个 workspace、Worktree、授权域和根的组合创建一次 Runtime。scope 是宿主给定的唯一不透明 workspace ID，root 是以斜杠结尾的规范 URI。运行时实例本身是隔离边界。同字符串重复 new 不会自动合并。不同授权范围必须分实例，禁止把可写 Runtime 交给非授权查询方。
+- 用同一个 Arc<Budget> 创建各实例和既有 Worker。提取运行在调用线程，Core 合并同键在途工作，不新建线程池。外层工作任务若已持租约，要给提取保留余量，避免重复计入同一临时量。
+- 每个 provider 注册一个活动 Analysis。version 表示提取器及编码版本，config 由语言侧绑定所有生效的配置、target 和 features。install 是替换操作，覆盖时淘汰该 provider 的所有旧分区。不要每次请求 install。同一 provider 同时需要多种语义上下文时，先共享上下文无关的文件事实，保留语言侧分上下文绑定。
+- Runtime.apply 接收可信宿主提供的 Change 数组。Saved 只能使用确认后的基础内容。Edit、Close 只作用于已连接会话。编辑后保存不自动关闭覆盖。文件事件复用 MemoryHost 的校验和实际文本差量，按 URI 清除对应基础分区。同内容保存及 Rescan 未变项命中旧缓存。外部依赖变化用 invalidate(&analysis, &[受影响的消费者 URI])，只清除指定提供者的基础及覆盖结果。多个事件需跨调用同步时，调用者需在更新完成前暂停相关语义交付。
+- Session 只接收受权来源，view 由 Core 核验 URI、配置、会话与覆盖来源。facts 在未命中时从相同来源读取再调用提取器，发布前复核源代次、取消、权限与会话令牌。会话间不能转移票据。没有任意上传字节的提交入口。单文件提取器是可信语言代码，必须仅使用提供的 URI、文本及不可变配置，禁止读取外部可变状态或递归调用运行时。语言自有编码需有界、可验证，不在缓存中复制完整源码或 AST。
+- Session.handle 是只读 H1/Hosted 适配器。revision 由运行时维护，基础和配置变化推进所有会话，覆盖变化只推进当前会话。用同一个句柄读取请求 revision 和 Hosted generation。它不支持写入、旧式 submit、事件订阅或外部依赖读取。语言侧把错误映射为现有取消、过期、预算或不完整状态，不把缺失当作确定的无结果。最终交付仍须经 collect 或 Hosted 校验。
+- release(Some(id))、release(None) 或释放最后一个 Session 和关联 Handle 可解除该连接。最后一个连接解除时清空事实。revoke 永久关闭整个授权域，清理基础输入、覆盖与注册器，拒绝在途提交。已交出的 Arc 在读者释放前仍持有数据和租约，无法远程抹除。提供者必须配合取消，等待者可独立退出。
+
+## 最小调用
+
+以下用单词长度示意 opaque 编码。可执行的普通与 Hosted 双入口样例在 [Consumer 测试](../tests/shared_facts.rs)。
+
+~~~rust
+use hyper_lsp_core::{shared::{Analysis, Runtime}, Budget, Cancellation, Change, Result};
+use std::sync::Arc;
+
+fn file_facts() -> Result<()> {
+    let budget = Arc::new(Budget::new(4096));
+    let rt = Runtime::new("W1/tree1/grant1", "file:///fixture/", budget)?;
+    let spec = Analysis { provider: "p".into(), version: 1, config: "debug".into() };
+    rt.install(spec.clone(), 512, |_, text, _| Ok(text.len().to_le_bytes().to_vec()))?;
+    let uri = "file:///fixture/a";
+    rt.apply(&[Change::Saved { uri: uri.into(), text: "base".into() }])?;
+    let session = rt.session("a")?;
+    let ticket = session.view(&spec, uri)?;
+    let result = session.facts(&ticket, &Cancellation::default())?;
+    assert_eq!(result.as_slice(), 4usize.to_le_bytes());
+    Ok(())
+}
+~~~
+
+## 验收回执
+
+Windows x64，Cargo 1.97.1，既有缓存，串行离线。以下命令实际通过。全功能目标共 71 项，含新增 16 项；无默认功能复跑相同 16 项。Windows 链接器对 runtime 输出建库提示，测试退出码为 0。
+
+~~~powershell
+cargo fmt --all -- --check
+cargo clippy --offline --locked -j1 --all-features --lib --test shared_facts -- -D warnings
+cargo test --offline --locked -j1 --all-features --lib --test shared_facts --test host --test index --test runtime --test g3_delta --test h1 --test hosted --test process --test query_coverage -- --test-threads=1
+cargo test --locked --offline -j1 --no-default-features --test shared_facts -- --test-threads=1
+~~~
+
+| 夹具观测 | 结果 |
+|---|---|
+| 同 URI 两提供者，A/P → B/Q → B/P | 提取共 2 次 |
+| A/B 并发读基础，同时取消另一个等待者 | 提取 1 次，两个有效读者成功，等待者在首个提取结束前收到 Cancelled |
+| A/B 交替、A 草稿、释放后同名重连 | 共 2 次，基础和草稿各 1 次 |
+| H1 DocumentSymbol → Hosted structure | 提取 1 次，编辑后两个旧请求均 Stale |
+| 未变保存、Rescan 仅新增无关文件 | 原文件累计 1 次 |
+| 512 字节压力夹具 | 峰值显式租约 512 字节，固定读者阻止淘汰，释放后可重用，最终归零 |
+| 在途保存、关闭或撤权，错配置、非法批次、超额输出 | 拒绝陈旧或未授权结果，失败不发布 |
+
+每次提取预留声明的工作字节，完成后按 Vec 容量和 Facts 结构大小缩减。source_fingerprint 只作进程内观测，缓存有效性由文本精确比较和来源代次保障。预算不含基础文本、覆盖、槽和键元数据、分配器、第三方解析器实际内部用量。不要预载整仓文本。压力淘汰扫描当前实例，跨实例共享总额度而不互相清除。最后会话释放后基础输入随 Runtime 保留到撤权或销毁。尚未验证整机内存、吞吐、包增量和真实样本导航，未实现重启复用。
+
+## 首批迁移建议（待各仓验证）
+
+先选 Java 单文件声明提取，让 documentSymbol 与 Hosted structure 共享声明名、完整范围、选择范围及签名的同一份编码，保留原有类型解析和重载判断。Web 可先接独立脚本或组件的局部声明，跨文件别名和 HTTP 绑定继续由 Web 负责。Rust 先接单文件语法声明，保留 crate、mod、cfg 和宏上下文。不要仅凭文件事实升级为 exact。
+
+各仓在真实 Provider 提取点计数，对照原入口跑两个会话、编辑关闭、保存改名、依赖与配置变化、错误和竞争样本。报告解析次数、正确直达分母、错跳、候选、Partial、延迟和 Windows 内存，禁止以降低召回达成零错跳。阶段二再验证版本化 SQLite 与重启零重分析。

@@ -1,0 +1,479 @@
+//! In-process, file-local analysis for a single trusted workspace grant.
+use crate::{Budget, Cancellation, Change, Error, HostServices, Lease, MemoryHost, Result};
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{Arc, Mutex, Weak},
+};
+
+/// Identity of one registered file extractor. Config includes all inputs
+/// affecting interpretation, including target or feature selections.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Analysis {
+    pub provider: String,
+    pub version: u32,
+    pub config: String,
+}
+type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;
+struct Analyzer {
+    id: Analysis,
+    bytes: usize,
+    extract: Box<Extract>,
+}
+/// Immutable provider-owned bytes. Holding the Arc pins its lease.
+pub struct Facts {
+    fingerprint: u64,
+    data: Vec<u8>,
+    _lease: Lease,
+}
+impl Facts {
+    /// In-process change hint only. Never a persistent key or authorization proof.
+    pub fn source_fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+}
+#[derive(Default)]
+struct Slot {
+    identity: Arc<()>,
+    used: u64,
+    owner: Option<std::thread::ThreadId>,
+    facts: Option<Arc<Facts>>,
+}
+struct Attachment {
+    overlay_epoch: u64,
+    token: Arc<()>,
+    revision: u64,
+}
+// Provider, URI and optional draft owner. Scope is implicit in this runtime.
+type Key = (String, String, Option<String>);
+#[derive(Default)]
+struct State {
+    clock: u64,
+    revision: u64,
+    revoked: bool,
+    analyzers: BTreeMap<String, Arc<Analyzer>>,
+    sessions: BTreeMap<String, Attachment>,
+    slots: BTreeMap<Key, Slot>,
+}
+
+impl State {
+    fn advance_all(&mut self) {
+        self.revision += 1;
+        for attachment in self.sessions.values_mut() {
+            attachment.revision = self.revision;
+        }
+    }
+    fn forget(&mut self, uri: &str, session: Option<&String>) {
+        for provider in self.analyzers.keys() {
+            self.slots
+                .remove(&(provider.clone(), uri.into(), session.cloned()));
+        }
+    }
+    fn reserve(&mut self, budget: &Budget, bytes: usize) -> Result<Lease> {
+        if self.revoked {
+            return Err(Error::Denied);
+        }
+        if bytes > budget.capacity() {
+            return budget.reserve(bytes);
+        }
+        loop {
+            if let Ok(lease) = budget.reserve(bytes) {
+                return Ok(lease);
+            }
+            let victim = self
+                .slots
+                .values_mut()
+                .filter(|s| s.facts.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
+                .min_by_key(|s| s.used)
+                .ok_or(Error::BudgetExceeded)?;
+            victim.facts = None;
+        }
+    }
+}
+/// Trusted writer for one workspace, worktree and authorization domain.
+/// Share clones within that scope. Only pass sessions to query adapters.
+#[derive(Clone)]
+pub struct Runtime {
+    scope: String,
+    host: Arc<MemoryHost>,
+    budget: Arc<Budget>,
+    state: Arc<Mutex<State>>,
+    ready: Arc<std::sync::Condvar>,
+}
+/// A single attachment. Handles and Arc clones share this attachment.
+pub struct Session {
+    rt: Runtime,
+    id: String,
+    token: Arc<()>,
+}
+/// Opaque ticket bound to a session, source generation and extractor.
+/// It retains neither text nor provider state.
+pub struct View {
+    key: Key,
+    slot: Weak<()>,
+    token: Arc<()>,
+    overlay_epoch: u64,
+}
+impl Runtime {
+    pub fn new(scope: &str, root: &str, budget: Arc<Budget>) -> Result<Self> {
+        if scope.is_empty() || !root.ends_with('/') {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            scope: scope.to_owned(),
+            host: Arc::new(MemoryHost::new(root, 0, 0, BTreeMap::new())),
+            budget,
+            state: Arc::default(),
+            ready: Arc::default(),
+        })
+    }
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+    /// Permanently deny future reads and writes. Already delivered bytes cannot be recalled.
+    pub fn revoke(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.revoked = true;
+        state.revision = u64::MAX;
+        state.slots.clear();
+        let analyzers = std::mem::take(&mut state.analyzers);
+        state.sessions.clear();
+        self.host.release(None);
+        let _ = self.host.apply(&[Change::Rescan {
+            files: BTreeMap::new(),
+        }]);
+        drop(state);
+        drop(analyzers);
+    }
+    /// The language supplies affected file URIs for changes outside the file.
+    pub fn invalidate(&self, id: &Analysis, uris: &[&str]) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.revoked
+            || !state
+                .analyzers
+                .get(&id.provider)
+                .is_some_and(|a| a.id == *id)
+        {
+            return Err(Error::Denied);
+        }
+        for uri in uris {
+            self.host.check(uri)?;
+        }
+        state.advance_all();
+        for uri in uris {
+            state
+                .slots
+                .remove(&(id.provider.clone(), (*uri).into(), None));
+            let State {
+                sessions, slots, ..
+            } = &mut *state;
+            for session in sessions.keys() {
+                slots.remove(&(id.provider.clone(), (*uri).into(), Some(session.clone())));
+            }
+        }
+        Ok(())
+    }
+    /// Only the authorized owner feeds confirmed base snapshots and editor changes.
+    pub fn apply(&self, changes: &[Change]) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.revoked {
+            return Err(Error::Denied);
+        }
+        for change in changes {
+            if let Change::Edit { session, .. } | Change::Close { session, .. } = change
+                && !state.sessions.contains_key(session)
+            {
+                return Err(Error::Denied);
+            }
+        }
+        let applied = self
+            .host
+            .apply_tracked(changes, |uri| state.forget(uri, None))?;
+        if applied.pending {
+            state.advance_all();
+        } else if changes
+            .iter()
+            .any(|c| matches!(c, Change::Edit { .. } | Change::Close { .. }))
+        {
+            state.revision += 1;
+        }
+        let revision = state.revision;
+        for change in changes {
+            match change {
+                Change::Edit {
+                    session, document, ..
+                } => {
+                    state.forget(&document.uri, Some(session));
+                    let attachment = state.sessions.get_mut(session).unwrap();
+                    attachment.revision = revision;
+                    attachment.overlay_epoch = revision;
+                }
+                Change::Close { session, uri } => {
+                    state.forget(uri, Some(session));
+                    let attachment = state.sessions.get_mut(session).unwrap();
+                    attachment.revision = revision;
+                    attachment.overlay_epoch = revision;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+    /// Install once per provider. Reinstallation invalidates its earlier slots.
+    /// Reserve bytes for scratch plus output before extraction. The callback
+    /// must stay within that allowance and observe cancellation. It must not
+    /// capture the Runtime or recursively wait on another extraction.
+    pub fn install(
+        &self,
+        id: Analysis,
+        bytes: usize,
+        extract: impl Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.revoked {
+            return Err(Error::Denied);
+        }
+        if id.provider.is_empty() || id.config.is_empty() || bytes == 0 {
+            return Err(Error::Invalid);
+        }
+        state.advance_all();
+        state.slots.retain(|(p, _, _), _| p != &id.provider);
+        let previous = state.analyzers.insert(
+            id.provider.clone(),
+            Arc::new(Analyzer {
+                id,
+                bytes,
+                extract: Box::new(extract),
+            }),
+        );
+        drop(state);
+        drop(previous);
+        Ok(())
+    }
+    pub fn session(&self, id: &str) -> Result<Arc<Session>> {
+        let mut state = self.state.lock().unwrap();
+        if state.revoked {
+            return Err(Error::Denied);
+        }
+        if id.is_empty() || state.sessions.contains_key(id) {
+            return Err(Error::Conflict);
+        }
+        let token = Arc::new(());
+        let revision = state.revision;
+        state.sessions.insert(
+            id.into(),
+            Attachment {
+                overlay_epoch: 0,
+                token: token.clone(),
+                revision,
+            },
+        );
+        Ok(Arc::new(Session {
+            rt: self.clone(),
+            id: id.into(),
+            token,
+        }))
+    }
+}
+impl Session {
+    fn active(&self, state: &State) -> bool {
+        !state.revoked
+            && state
+                .sessions
+                .get(&self.id)
+                .is_some_and(|t| Arc::ptr_eq(&t.token, &self.token))
+    }
+    /// A read-only adapter for H1 collect and Hosted. Drop all handles to detach.
+    pub fn handle(self: &Arc<Self>) -> crate::Handle {
+        crate::Handle {
+            workspace: self.rt.scope.clone(),
+            host: self.clone(),
+        }
+    }
+    pub fn view(&self, id: &Analysis, uri: &str) -> Result<View> {
+        let mut state = self.rt.state.lock().unwrap();
+        if !self.active(&state) {
+            return Err(Error::Denied);
+        }
+        state
+            .analyzers
+            .get(&id.provider)
+            .filter(|a| a.id == *id)
+            .ok_or(Error::Denied)?;
+        self.rt.host.read(&self.id, uri)?;
+        let overlay_epoch = state.sessions[&self.id].overlay_epoch;
+        let key = (
+            id.provider.clone(),
+            uri.to_owned(),
+            self.rt
+                .host
+                .has_overlay(&self.id, uri)
+                .then(|| self.id.clone()),
+        );
+        let slot = &state.slots.entry(key.clone()).or_default().identity;
+        Ok(View {
+            key,
+            slot: Arc::downgrade(slot),
+            token: self.token.clone(),
+            overlay_epoch,
+        })
+    }
+    fn check(&self, view: &View, state: &State) -> Result<()> {
+        if !self.active(state) || !Arc::ptr_eq(&view.token, &self.token) {
+            return Err(Error::Denied);
+        }
+        if state.sessions[&self.id].overlay_epoch != view.overlay_epoch {
+            return Err(Error::Stale);
+        }
+        if !state
+            .slots
+            .get(&view.key)
+            .is_some_and(|cell| Weak::ptr_eq(&Arc::downgrade(&cell.identity), &view.slot))
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    /// Read or extract one opaque file payload. The owner runs synchronously
+    /// without the workspace lock. Concurrent callers wait on the same slot.
+    pub fn facts(&self, view: &View, cancel: &Cancellation) -> Result<Arc<Facts>> {
+        let mut state = self.rt.state.lock().unwrap();
+        let owner = std::thread::current().id();
+        loop {
+            self.check(view, &state)?;
+            if cancel.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            state.clock = state.clock.wrapping_add(1);
+            let now = state.clock;
+            let slot = state.slots.get_mut(&view.key).unwrap();
+            slot.used = now;
+            if let Some(hit) = &slot.facts {
+                return Ok(hit.clone());
+            }
+            match slot.owner {
+                None => break,
+                Some(thread) if thread == owner => return Err(Error::Conflict),
+                _ => {
+                    // Cancellation tokens do not signal the condition variable.
+                    state = self
+                        .rt
+                        .ready
+                        .wait_timeout(state, std::time::Duration::from_millis(10))
+                        .unwrap()
+                        .0;
+                }
+            }
+        }
+        let snap = self.rt.host.read(&self.id, &view.key.1)?;
+        let analyzer = state.analyzers[&view.key.0].clone();
+        let mut lease = state.reserve(&self.rt.budget, analyzer.bytes)?;
+        state.slots.get_mut(&view.key).unwrap().owner = Some(owner);
+        drop(state);
+
+        // Provider code never runs under the workspace lock. A panic must
+        // release the in-flight marker too, so a waiter can retry.
+        // Hash once on a miss. Cache validity uses exact base byte equality
+        // (MemoryHost::apply_tracked) and unforgeable slot generations.
+        let mut digest = DefaultHasher::new();
+        snap.text.hash(&mut digest);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (analyzer.extract)(&view.key.1, &snap.text, cancel)
+        }));
+
+        let mut state = self.rt.state.lock().unwrap();
+        self.rt.ready.notify_all();
+        if let Some(cell) = state.slots.get_mut(&view.key)
+            && Weak::ptr_eq(&Arc::downgrade(&cell.identity), &view.slot)
+        {
+            cell.owner = None;
+        }
+        self.check(view, &state)?;
+        if cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let data = result.map_err(|_| Error::Unavailable)??;
+        lease.reduce_to(
+            data.capacity()
+                .checked_add(std::mem::size_of::<Facts>())
+                .ok_or(Error::BudgetExceeded)?,
+        )?;
+        let facts = Arc::new(Facts {
+            fingerprint: digest.finish(),
+            data,
+            _lease: lease,
+        });
+        state.slots.get_mut(&view.key).unwrap().facts = Some(facts.clone());
+        Ok(facts)
+    }
+}
+
+impl Session {
+    fn detach(&self) {
+        let mut state = self.rt.state.lock().unwrap();
+        if !self.active(&state) {
+            return;
+        }
+        self.rt.host.release(Some(&self.id));
+        state.sessions.remove(&self.id);
+        let last = state.sessions.is_empty();
+        state
+            .slots
+            .retain(|(_, _, s), _| !last && s.as_ref() != Some(&self.id));
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+impl HostServices for Session {
+    fn reserve(&self, bytes: usize) -> Result<Lease> {
+        let mut state = self.rt.state.lock().unwrap();
+        if !self.active(&state) {
+            return Err(Error::Denied);
+        }
+        state.reserve(&self.rt.budget, bytes)
+    }
+    fn list(&self) -> Vec<String> {
+        let state = self.rt.state.lock().unwrap();
+        if !self.active(&state) {
+            vec![]
+        } else {
+            self.rt.host.list()
+        }
+    }
+    fn subscribe(&self) -> Result<std::sync::mpsc::Receiver<crate::Applied>> {
+        Err(Error::Unavailable)
+    }
+    fn read(&self, session: &str, uri: &str) -> Result<crate::Snapshot> {
+        let state = self.rt.state.lock().unwrap();
+        if !self.active(&state) || session != self.id {
+            return Err(Error::Denied);
+        }
+        let mut snap = self.rt.host.read(session, uri)?;
+        snap.revision = state.sessions[&self.id].revision;
+        Ok(snap)
+    }
+    fn revision(&self) -> u64 {
+        let state = self.rt.state.lock().unwrap();
+        if self.active(&state) {
+            state.sessions[&self.id].revision
+        } else {
+            u64::MAX
+        }
+    }
+    fn apply(&self, _: &[Change]) -> Result<crate::Applied> {
+        Err(Error::Denied)
+    }
+    fn release(&self, session: Option<&str>) {
+        if session.is_none_or(|id| id == self.id) {
+            self.detach();
+        }
+    }
+}

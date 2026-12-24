@@ -586,3 +586,55 @@ fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
         ));
     }
 }
+
+#[test]
+fn release_saved_batches_reuse_sqlite_in_one_runtime_and_after_restart() {
+    let dir = CacheDir::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let spec = key("p");
+    let c = Cancellation::default();
+    {
+        let rt = dir.open();
+        install(&rt, spec.clone(), &calls);
+        let a = rt.session("a").unwrap();
+        let b = rt.session("b").unwrap();
+        for (uri, text, expected) in [
+            (X, "alpha file", 1),
+            (Y, "beta file", 2),
+            (X, "alpha file", 2),
+        ] {
+            rt.apply(&[save(uri, text)]).unwrap();
+            let revision = a.revision();
+            let old = b.view(&spec, uri).unwrap();
+            assert!(
+                read(&a, &spec, uri)
+                    .unwrap()
+                    .ends_with(text.split_once(' ').unwrap().0)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), expected);
+            assert_eq!(rt.release_saved(&a, revision, &[uri], &c), Ok(text.len()));
+            assert_ne!(b.revision(), revision);
+            assert!(b.handle().list().is_empty());
+            assert!(matches!(b.facts(&old, &c), Err(Error::Stale)));
+            assert_eq!(read(&b, &spec, uri), Err(Error::Missing));
+        }
+        let stats = rt.cache_stats().unwrap();
+        assert_eq!((stats.hits, stats.writes), (1, 2));
+    }
+    let rt = dir.open();
+    install(&rt, spec.clone(), &calls);
+    let s = rt.session("a").unwrap();
+    assert_eq!(read(&s, &spec, X), Err(Error::Missing));
+    rt.apply(&[save(X, "alpha file"), save(Y, "beta file")])
+        .unwrap();
+    for uri in [X, Y] {
+        read(&s, &spec, uri).unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    rt.release_saved(&s, s.revision(), &[X, Y], &c).unwrap();
+    rt.apply(&[save(X, "gamma file"), save(Y, "beta file")])
+        .unwrap();
+    assert_eq!(read(&s, &spec, X).unwrap(), "p/debug/1:gamma");
+    assert_eq!(read(&s, &spec, Y).unwrap(), "p/debug/1:beta");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

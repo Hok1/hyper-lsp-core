@@ -84,3 +84,20 @@ fn worker_preempts_and_releases_lease_on_idle() {
     assert!(budget.reserve(20).is_ok());
     assert!(worker.needs_rescan());
 }
+#[test]
+fn hot_cache_preserves_pins_and_yields_idle_budget() {
+    use hyper_lsp_core::*;
+    use std::sync::Arc;
+    let budget = Arc::new(Budget::new(10));
+    let mut cache = HotCache::new(budget.clone(), 2);
+    cache.insert(1, "one", 5).unwrap();
+    cache.insert(2, "two", 5).unwrap();
+    let pin = cache.get(&1).unwrap();
+    cache.insert(3, "three", 5).unwrap();
+    assert!(cache.get(&2).is_none());
+    assert_eq!(**pin, "one");
+    cache.reclaim();
+    assert!(budget.reserve(6).is_err());
+    drop(pin);
+    assert!(budget.reserve(10).is_ok());
+}

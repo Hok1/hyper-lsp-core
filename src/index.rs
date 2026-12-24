@@ -60,6 +60,7 @@ PRAGMA user_version=1;",
             }
             _ => return Err(Error::Invalid),
         }
+        refresh_derived(&tx, current(&tx)?, &Cancellation::default())?;
         tx.commit()?;
         let mut index = Self(db, lock);
         index.limit_bytes(PROJECT_BYTES)?;
@@ -76,6 +77,15 @@ PRAGMA user_version=1;",
         changes: &[Replacement],
         c: &Cancellation,
     ) -> Result<u64> {
+        self.replace_pending(expected, changes, c, &std::collections::BTreeSet::new())
+    }
+    pub(crate) fn replace_pending(
+        &mut self,
+        expected: u64,
+        changes: &[Replacement],
+        c: &Cancellation,
+        pending: &std::collections::BTreeSet<&str>,
+    ) -> Result<u64> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -83,7 +93,7 @@ PRAGMA user_version=1;",
             return Err(Error::Stale);
         }
         {
-            refresh_dependencies(&tx, expected, c)?;
+            refresh_derived(&tx, expected, c)?;
             tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS touched(uri TEXT PRIMARY KEY) WITHOUT ROWID; DELETE FROM touched;")?;
             let mut touch = tx.prepare("INSERT INTO touched VALUES(?1)")?;
             for change in changes {
@@ -96,20 +106,33 @@ PRAGMA user_version=1;",
                 "WITH RECURSIVE affected(uri) AS (
  SELECT uri FROM touched UNION SELECT d.owner FROM dependencies d JOIN affected a ON d.target=a.uri)
  INSERT OR IGNORE INTO touched SELECT uri FROM affected;
+ INSERT OR IGNORE INTO incomplete SELECT uri FROM touched;
  DELETE FROM records WHERE uri IN (SELECT uri FROM touched);
+ DELETE FROM symbols_v2 WHERE owner IN (SELECT uri FROM touched);
  DELETE FROM dependencies WHERE owner IN (SELECT uri FROM touched);",
             )?;
             let mut edge = tx.prepare("INSERT OR IGNORE INTO dependencies VALUES(?1,?2)")?;
-            let mut delete = tx.prepare("DELETE FROM records WHERE uri=?1")?;
+            let mut names = tx.prepare("INSERT INTO symbols_v2 VALUES(?1,?2,?3)")?;
+            let mut completed = tx.prepare("DELETE FROM incomplete WHERE uri=?1")?;
             let mut write = tx.prepare("INSERT OR REPLACE INTO records VALUES(?1,?2)")?;
             for change in changes {
                 if c.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if change.facts.is_empty() {
-                    delete.execute([&change.uri])?;
-                } else {
-                    add_edges(&mut edge, &change.uri, &change.facts)?;
+                let incomplete = change.facts.iter().any(|f| {
+                    matches!(
+                        f,
+                        Fact::File {
+                            complete: false,
+                            ..
+                        }
+                    )
+                });
+                if !incomplete && !pending.contains(change.uri.as_str()) {
+                    completed.execute([&change.uri])?;
+                }
+                if !change.facts.is_empty() {
+                    add_derived(&mut names, &mut edge, &change.uri, &change.facts)?;
                     let data = serde_json::to_vec(&change.facts).map_err(|_| Error::Invalid)?;
                     write.execute(rusqlite::params![change.uri, data])?;
                 }
@@ -117,7 +140,7 @@ PRAGMA user_version=1;",
         }
         let next = expected.checked_add(1).ok_or(Error::Invalid)?;
         tx.execute("UPDATE metadata SET revision=?1", [next])?;
-        tx.execute("UPDATE dependency_version SET revision=?1", [next])?;
+        tx.execute("UPDATE derived_v2_revision SET revision=?1", [next])?;
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -181,27 +204,45 @@ impl Index {
         Ok((Self::open(dir, workspace)?, false))
     }
 }
-fn add_edges(stmt: &mut rusqlite::Statement<'_>, uri: &str, facts: &[Fact]) -> Result<()> {
-    for fact in facts {
-        if let Fact::Edge { target, .. } = fact {
-            stmt.execute([uri, target.as_str()])?;
+fn add_derived(
+    names: &mut rusqlite::Statement<'_>,
+    edge: &mut rusqlite::Statement<'_>,
+    uri: &str,
+    facts: &[Fact],
+) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (ordinal, fact) in facts.iter().enumerate() {
+        match fact {
+            Fact::Edge { target, .. } => {
+                edge.execute([uri, target.as_str()])?;
+            }
+            Fact::Symbol { item, .. }
+                if item.uri == uri
+                    && seen.insert(serde_json::to_vec(fact).map_err(|_| Error::Invalid)?) =>
+            {
+                names.execute(rusqlite::params![uri, ordinal, item.name.to_lowercase()])?;
+            }
+            _ => {}
         }
     }
     Ok(())
 }
 /// A v1 writer may advance metadata without updating the derived reverse map.
-fn refresh_dependencies(tx: &Transaction, expected: u64, c: &Cancellation) -> Result<()> {
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS dependencies(owner TEXT,target TEXT, PRIMARY KEY(owner,target)) WITHOUT ROWID;
+fn refresh_derived(tx: &Transaction, expected: u64, c: &Cancellation) -> Result<()> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS incomplete(uri TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS symbols_v2(owner TEXT,ordinal INTEGER,name TEXT,PRIMARY KEY(owner,ordinal)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dependencies(owner TEXT,target TEXT, PRIMARY KEY(owner,target)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS by_target ON dependencies(target);
-CREATE TABLE IF NOT EXISTS dependency_version(revision INTEGER NOT NULL);")?;
+CREATE TABLE IF NOT EXISTS derived_v2_revision(revision INTEGER NOT NULL);")?;
     let version: Option<u64> = tx
-        .query_row("SELECT revision FROM dependency_version", [], |r| r.get(0))
+        .query_row("SELECT revision FROM derived_v2_revision", [], |r| r.get(0))
         .optional()?;
     if version == Some(expected) {
         return Ok(());
     }
-    tx.execute_batch("DELETE FROM dependencies; DELETE FROM dependency_version; INSERT INTO dependency_version VALUES(0);")?;
+    tx.execute_batch("DELETE FROM incomplete; DELETE FROM symbols_v2; DELETE FROM dependencies; DELETE FROM derived_v2_revision; INSERT INTO derived_v2_revision SELECT revision FROM metadata;")?;
     let mut edge = tx.prepare("INSERT OR IGNORE INTO dependencies VALUES(?1,?2)")?;
+    let mut names = tx.prepare("INSERT INTO symbols_v2 VALUES(?1,?2,?3)")?;
     let mut scan = tx.prepare("SELECT uri,facts FROM records")?;
     let mut rows = scan.query([])?;
     while let Some(row) = rows.next()? {
@@ -210,7 +251,21 @@ CREATE TABLE IF NOT EXISTS dependency_version(revision INTEGER NOT NULL);")?;
         }
         let facts: Vec<Fact> =
             serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?).map_err(|_| Error::Invalid)?;
-        add_edges(&mut edge, &row.get::<_, String>(0)?, &facts)?;
+        if facts.iter().any(|f| {
+            matches!(
+                f,
+                Fact::File {
+                    complete: false,
+                    ..
+                }
+            )
+        }) {
+            tx.execute(
+                "INSERT INTO incomplete VALUES(?1)",
+                [row.get::<_, String>(0)?],
+            )?;
+        }
+        add_derived(&mut names, &mut edge, &row.get::<_, String>(0)?, &facts)?;
     }
     Ok(())
 }
@@ -310,5 +365,87 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
         Err(Error::BudgetExceeded)
     } else {
         Ok(total)
+    }
+}
+impl ReadSnapshot<'_> {
+    /// Ranked workspace recall. Limit materialization to this page plus one row.
+    pub fn symbols(&self, r: &Request, c: &Cancellation) -> Result<Page> {
+        if r.operation != Operation::WorkspaceSymbol
+            || r.contract != "H1"
+            || r.session_id.is_empty()
+            || r.request_id.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        let owner: String = self
+            .tx
+            .query_row("SELECT workspace FROM metadata", [], |row| row.get(0))?;
+        if owner != r.workspace_id {
+            return Err(Error::Denied);
+        }
+        if r.revision != self.revision {
+            return Err(Error::Stale);
+        }
+        let query = r.query.as_deref().ok_or(Error::Invalid)?;
+        let (mut page, window) = page_window(r, usize::MAX);
+        if page.status == Status::Stale {
+            return Err(Error::Stale);
+        }
+        if page.status != Status::Ok || window.start > i64::MAX as usize {
+            return Err(Error::Invalid);
+        }
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self
+            .tx
+            .query_row("SELECT EXISTS(SELECT 1 FROM incomplete)", [], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            page.complete = false;
+            page.status = Status::Partial;
+            page.reason = Some("incomplete or invalidated files".into());
+        }
+        let mut stmt=self.tx.prepare_cached("WITH hits AS MATERIALIZED (
+ SELECT owner,ordinal,name FROM symbols_v2 WHERE instr(name,?1)>0
+ ORDER BY name=?1 DESC,instr(name,?1),name,owner,ordinal LIMIT ?2 OFFSET ?3)
+ SELECT json_extract(CAST(records.facts AS TEXT),'$['||hits.ordinal||']')
+ FROM hits CROSS JOIN records ON records.uri=hits.owner ORDER BY hits.name=?1 DESC,instr(hits.name,?1),hits.name,hits.owner,hits.ordinal")?;
+        let mut rows = stmt.query(rusqlite::params![
+            query.to_lowercase(),
+            window.len() + 1,
+            window.start
+        ])?;
+        while let Some(row) = rows.next()? {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if page.items.len() == window.len() {
+                return Ok(page);
+            }
+            let data: String = row.get(0)?;
+            let Fact::Symbol {
+                mut item,
+                module,
+                qualified_name,
+                signature,
+            } = serde_json::from_str(&data).map_err(|_| Error::Invalid)?
+            else {
+                return Err(Error::Invalid);
+            };
+            if item.symbol_id.is_none() {
+                item.symbol_id = Some(
+                    serde_json::to_string(&(&owner, module, qualified_name, &item.kind, signature))
+                        .map_err(|_| Error::Invalid)?,
+                );
+            }
+            page.items.push(item);
+        }
+        if page.items.is_empty() && window.start > 0 {
+            return Err(Error::Stale);
+        }
+        page.next_cursor = None;
+        Ok(page)
     }
 }

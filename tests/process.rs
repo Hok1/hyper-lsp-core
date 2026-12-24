@@ -308,3 +308,34 @@ fn routes_adapter_limits_to_negotiated_snapshot() {
     .unwrap();
     assert_eq!(result["result"]["items"], fixture()["routes"]);
 }
+#[test]
+fn reusable_cli_respects_authorized_root_and_query_budget() {
+    use hyper_lsp_core::*;
+    let (_, h) = conformance::fixture_host();
+    let run = |root: &str| {
+        cli::run(
+            &Navigation,
+            &h,
+            "file:///fixture/",
+            &[
+                "query",
+                "--root",
+                root,
+                "--request",
+                "docs/fixtures.json",
+                "--json",
+            ],
+        )
+    };
+    assert_eq!(run("file:///different/"), Err(Error::Denied));
+    let page = run("file:///fixture/").unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let index = cli::run(
+        &Navigation,
+        &h,
+        "file:///fixture/",
+        &["index", "--root", "file:///fixture/", "--json"],
+    )
+    .unwrap();
+    assert_eq!(index["revision"], 7);
+}

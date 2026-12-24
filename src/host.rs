@@ -383,9 +383,15 @@ impl HostServices for MemoryHost {
                         facts: vec![],
                     })
                     .collect();
-                db.get_mut()
-                    .unwrap()
-                    .replace(expected, &removed, &Cancellation::default())?;
+                db.get_mut().unwrap().replace_pending(
+                    expected,
+                    &removed,
+                    &Cancellation::default(),
+                    &delta
+                        .iter()
+                        .filter_map(|(uri, v)| v.is_some().then_some(uri.as_str()))
+                        .collect(),
+                )?;
             }
             for (uri, text) in delta {
                 match text {
@@ -468,5 +474,101 @@ impl ReadRoot {
         String::from_utf8(bytes)
             .map(Arc::from)
             .map_err(|_| Error::Invalid)
+    }
+}
+#[cfg(feature = "disk")]
+mod inventory {
+    use super::*;
+    use std::path::PathBuf;
+    /// Metadata hints for scheduling. Never use them as content or access proofs.
+    #[derive(Serialize, Deserialize)]
+    pub struct Inventory(BTreeMap<PathBuf, (u64, std::time::SystemTime)>);
+    impl Inventory {
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub fn changes(&self, next: &Self) -> Vec<PathBuf> {
+            let mut paths: Vec<_> = self
+                .0
+                .iter()
+                .filter(|(path, stamp)| next.0.get(*path) != Some(*stamp))
+                .map(|(path, _)| path.clone())
+                .collect();
+            paths.extend(next.0.keys().filter(|p| !self.0.contains_key(*p)).cloned());
+            paths.sort();
+            paths
+        }
+    }
+    impl ReadRoot {
+        /// Explicit rescan after watcher overflow. Skip links and fail closed on incomplete reads.
+        pub fn scan(&self, max_entries: usize, c: &Cancellation) -> Result<Inventory> {
+            let mut pending = vec![PathBuf::new()];
+            let mut files = BTreeMap::new();
+            let mut left = max_entries;
+            while let Some(dir) = pending.pop() {
+                if c.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let iter = if dir.as_os_str().is_empty() {
+                    self.0.entries()
+                } else {
+                    self.0.read_dir(&dir)
+                }
+                .map_err(|_| Error::Denied)?;
+                for entry in iter {
+                    if c.cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    left = left.checked_sub(1).ok_or(Error::BudgetExceeded)?;
+                    let entry = entry.map_err(|_| Error::Unavailable)?;
+                    let ty = entry.file_type().map_err(|_| Error::Unavailable)?;
+                    if ty.is_symlink() {
+                        continue;
+                    }
+                    let path = dir.join(entry.file_name());
+                    if ty.is_dir() {
+                        pending.push(path)
+                    } else if ty.is_file() {
+                        let meta = entry.metadata().map_err(|_| Error::Unavailable)?;
+                        files.insert(
+                            path,
+                            (
+                                meta.len(),
+                                meta.modified().map_err(|_| Error::Unavailable)?.into_std(),
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(Inventory(files))
+        }
+    }
+}
+#[cfg(feature = "disk")]
+pub use inventory::Inventory;
+#[cfg(feature = "sqlite")]
+impl MemoryHost {
+    /// Disk recall only. Suppress changed files until the language provider merges its overlay.
+    pub fn workspace_symbols(&self, r: &Request, c: &Cancellation) -> Result<Page> {
+        let state = self.state.read().unwrap();
+        let db = state
+            .index
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .lock()
+            .map_err(|_| Error::Unavailable)?;
+        let mut page = db.snapshot()?.symbols(r, c)?;
+        for ((session, uri), (_, text)) in &state.overlays {
+            if session == &r.session_id && state.base.get(uri) != Some(text) {
+                page.items.retain(|item| item.uri != *uri);
+                page.status = Status::Partial;
+                page.complete = false;
+                page.reason = Some("unsaved documents require overlay analysis".into());
+            }
+        }
+        Ok(page)
     }
 }

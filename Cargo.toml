@@ -29,3 +29,6 @@ required-features=["cli"]
 [[example]]
 name="measure"
 required-features=["sqlite"]
+[[example]]
+name="pipeline"
+required-features=["disk","sqlite","parser"]

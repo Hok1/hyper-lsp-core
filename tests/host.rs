@@ -162,3 +162,30 @@ fn scoped_disk_reads_reject_traversal_and_links() {
     fs::remove_dir(root.join("link")).unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+#[cfg(feature = "disk")]
+#[test]
+fn metadata_reconciliation_detects_lost_events_and_renames() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("hyper-scan-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("file"), "v1").unwrap();
+    fs::write(dir.join("sub/a"), "a").unwrap();
+    let root = ReadRoot::open(&dir).unwrap();
+    let c = Cancellation::default();
+    let before = root.scan(10, &c).unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(root.scan(1, &c).is_err());
+    assert!(before.changes(&root.scan(10, &c).unwrap()).is_empty());
+    fs::rename(dir.join("sub/a"), dir.join("b")).unwrap();
+    fs::write(dir.join("file"), "longer").unwrap();
+    let after = root.scan(10, &c).unwrap();
+    assert_eq!(
+        before.changes(&after),
+        ["b", "file", "sub/a"].map(std::path::PathBuf::from)
+    );
+    c.cancel();
+    assert!(root.scan(10, &c).is_err());
+    drop(root);
+    fs::remove_dir_all(dir).unwrap()
+}

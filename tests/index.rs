@@ -180,3 +180,210 @@ fn unknown_schema_is_never_evicted_or_rewritten() {
     assert_eq!(std::fs::read(path).unwrap(), original);
     std::fs::remove_dir_all(dir).unwrap()
 }
+#[test]
+fn symbol_search_pages_by_snapshot_and_keeps_overloads() {
+    let dir = std::env::temp_dir().join(format!("hyper-symbols-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = Index::open(&dir, "W1").unwrap();
+    let target = conformance::fixture_host().0.targets.remove(0);
+    let facts = ["runner", "run", "run"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut item = target.clone();
+            item.name = name.into();
+            item.symbol_id = Some(format!("W1:m:A.{name}({i})"));
+            Fact::Symbol {
+                item,
+                qualified_name: format!("A.{name}"),
+                module: "m".into(),
+                signature: i.to_string(),
+            }
+        })
+        .collect();
+    let c = Cancellation::default();
+    db.replace(
+        0,
+        &[Replacement {
+            uri: target.uri,
+            facts,
+        }],
+        &c,
+    )
+    .unwrap();
+    let snap = db.snapshot().unwrap();
+    let mut req:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"a","workspaceId":"W1","sessionId":"s","operation":"workspaceSymbol","query":"Run","revision":1,"limit":2})).unwrap();
+    let first = snap.symbols(&req, &c).unwrap();
+    assert_eq!(first.items.len(), 2);
+    assert!(first.items.iter().all(|i| i.name == "run"));
+    assert_ne!(first.items[0].symbol_id, first.items[1].symbol_id);
+    req.cursor = first.next_cursor;
+    req.request_id = "b".into();
+    let last = snap.symbols(&req, &c).unwrap();
+    assert_eq!(last.items[0].name, "runner");
+    assert!(last.next_cursor.is_none());
+    req.session_id = "other".into();
+    assert_eq!(snap.symbols(&req, &c), Err(Error::Stale));
+    drop(snap);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn non_ascii_symbol_recall_and_replacement_after_restart() {
+    let dir = std::env::temp_dir().join(format!("hyper-utf-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = Index::open(&dir, "W1").unwrap();
+    let mut item = conformance::fixture_host().0.targets.remove(0);
+    item.name = "Öffnen".into();
+    let uri = item.uri.clone();
+    let symbol = Fact::Symbol {
+        item,
+        qualified_name: "A.Öffnen".into(),
+        module: "m".into(),
+        signature: "()".into(),
+    };
+    let c = Cancellation::default();
+    db.replace(
+        0,
+        &[Replacement {
+            uri: uri.clone(),
+            facts: vec![symbol.clone(), symbol],
+        }],
+        &c,
+    )
+    .unwrap();
+    drop(db);
+    let mut db = Index::open(&dir, "W1").unwrap();
+    let mut req:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"a","workspaceId":"W1","sessionId":"s","operation":"workspaceSymbol","query":"öff","revision":1})).unwrap();
+    assert_eq!(
+        db.snapshot()
+            .unwrap()
+            .symbols(&req, &c)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    db.replace(1, &[Replacement { uri, facts: vec![] }], &c)
+        .unwrap();
+    req.revision = 2;
+    assert!(
+        db.snapshot()
+            .unwrap()
+            .symbols(&req, &c)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn overloads_without_provider_ids_keep_distinct_semantic_identities() {
+    let dir = std::env::temp_dir().join(format!("hyper-identity-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = Index::open(&dir, "W1").unwrap();
+    let item = conformance::fixture_host().0.targets.remove(0);
+    let symbols = ["(int)", "(long)"].map(|s| Fact::Symbol {
+        item: item.clone(),
+        qualified_name: "A.run".into(),
+        module: "m".into(),
+        signature: s.into(),
+    });
+    let c = Cancellation::default();
+    db.replace(
+        0,
+        &[Replacement {
+            uri: item.uri.clone(),
+            facts: symbols.into(),
+        }],
+        &c,
+    )
+    .unwrap();
+    let req:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"a","workspaceId":"W1","sessionId":"s","operation":"workspaceSymbol","query":"run","revision":1})).unwrap();
+    let page = db.snapshot().unwrap().symbols(&req, &c).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_ne!(page.items[0].symbol_id, page.items[1].symbol_id);
+    assert!(page.direct(&req).is_none());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn incomplete_file_prevents_certain_absence() {
+    let dir = std::env::temp_dir().join(format!("hyper-partial-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = Index::open(&dir, "W1").unwrap();
+    let c = Cancellation::default();
+    let row = Replacement {
+        uri: "file:///sample/0".into(),
+        facts: vec![Fact::File {
+            digest: "broken".into(),
+            complete: false,
+        }],
+    };
+    db.replace(0, &[row], &c).unwrap();
+    let req:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"a","workspaceId":"W1","sessionId":"s","operation":"workspaceSymbol","query":"missing","revision":1})).unwrap();
+    let page = db.snapshot().unwrap().symbols(&req, &c).unwrap();
+    assert_eq!(page.status, Status::Partial);
+    assert!(!page.complete && page.reason.is_some());
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap()
+}
+#[test]
+fn bound_queries_suppress_shadowed_disk_symbols_for_only_the_editing_session() {
+    let dir = std::env::temp_dir().join(format!("hyper-bound-search-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = Index::open(&dir, "W1").unwrap();
+    let item = conformance::fixture_host().0.targets.remove(0);
+    let uri = item.uri.clone();
+    let host = MemoryHost::indexed(
+        "file:///fixture/",
+        4096,
+        [(uri.clone(), "saved".into())].into(),
+        db,
+    )
+    .unwrap();
+    let row = Replacement {
+        uri: uri.clone(),
+        facts: vec![Fact::Symbol {
+            item,
+            module: "m".into(),
+            qualified_name: "Api.run".into(),
+            signature: "()".into(),
+        }],
+    };
+    let c = Cancellation::default();
+    host.submit(0, &[row], &c).unwrap();
+    host.apply(&[Change::Edit {
+        session: "S1".into(),
+        document: Document {
+            uri: uri.clone(),
+            version: 2,
+        },
+        text: "renamed".into(),
+    }])
+    .unwrap();
+    let mut req:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"a","workspaceId":"W1","sessionId":"S1","operation":"workspaceSymbol","query":"run","revision":1})).unwrap();
+    let page = host.workspace_symbols(&req, &c).unwrap();
+    assert!(page.items.is_empty());
+    assert_eq!(page.status, Status::Partial);
+    req.session_id = "S2".into();
+    assert!(
+        host.workspace_symbols(&req, &c)
+            .unwrap()
+            .direct(&req)
+            .is_some()
+    );
+    host.apply(&[Change::Saved {
+        uri,
+        text: "renamed".into(),
+    }])
+    .unwrap();
+    req.revision = 2;
+    assert_eq!(
+        host.workspace_symbols(&req, &c).unwrap().status,
+        Status::Partial
+    );
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap()
+}

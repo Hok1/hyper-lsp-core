@@ -213,3 +213,76 @@ impl<K> Drop for Worker<K> {
         }
     }
 }
+/// Keep the charge until the last reader releases the value.
+pub struct Cached<T> {
+    value: T,
+    _lease: Lease,
+}
+impl<T> std::ops::Deref for Cached<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+/// Small, bounded cache for immutable extracted facts, never whole-project ASTs.
+pub struct HotCache<K, T> {
+    budget: Arc<Budget>,
+    capacity: usize,
+    clock: u64,
+    items: BTreeMap<K, (u64, Arc<Cached<T>>)>,
+}
+impl<K: Ord + Clone, T> HotCache<K, T> {
+    pub fn new(budget: Arc<Budget>, capacity: usize) -> Self {
+        Self {
+            budget,
+            capacity,
+            clock: 0,
+            items: BTreeMap::new(),
+        }
+    }
+    pub fn get(&mut self, key: &K) -> Option<Arc<Cached<T>>> {
+        let (stamp, value) = self.items.get_mut(key)?;
+        self.clock += 1;
+        *stamp = self.clock;
+        Some(value.clone())
+    }
+    pub fn reclaim(&mut self) {
+        self.items.clear()
+    }
+    pub fn insert(&mut self, key: K, value: T, bytes: usize) -> Result<()> {
+        self.insert_with(key, bytes, || value)
+    }
+    pub fn insert_with(&mut self, key: K, bytes: usize, build: impl FnOnce() -> T) -> Result<()> {
+        if self.capacity == 0 {
+            return Err(Error::BudgetExceeded);
+        }
+        self.items.remove(&key);
+        let lease = loop {
+            if self.items.len() < self.capacity
+                && let Ok(lease) = self.budget.reserve(bytes)
+            {
+                break lease;
+            }
+            let victim = self
+                .items
+                .iter()
+                .filter(|(_, (_, v))| Arc::strong_count(v) == 1)
+                .min_by_key(|(_, (age, _))| *age)
+                .map(|(k, _)| k.clone())
+                .ok_or(Error::BudgetExceeded)?;
+            self.items.remove(&victim);
+        };
+        self.clock += 1;
+        self.items.insert(
+            key,
+            (
+                self.clock,
+                Arc::new(Cached {
+                    value: build(),
+                    _lease: lease,
+                }),
+            ),
+        );
+        Ok(())
+    }
+}

@@ -305,7 +305,7 @@ fn page_window(r: &Request, count: usize) -> (Page, std::ops::Range<usize>) {
             _ => return (r.page(Status::Stale, vec![]), 0..0),
         },
     };
-    let end = (start + limit).min(count);
+    let end = start.saturating_add(limit).min(count);
     let mut page = r.page(Status::Ok, vec![]);
     if count > end {
         page.next_cursor = Some(format!("{end}:{scope}"))
@@ -384,6 +384,8 @@ impl Route {
         }) && other.next().is_none()
     }
 }
+#[cfg(feature = "cli")]
+pub mod cli;
 #[cfg(feature = "sqlite")]
 pub mod index;
 #[cfg(feature = "parser")]

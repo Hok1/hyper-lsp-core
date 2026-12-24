@@ -672,3 +672,126 @@ fn released_rows_still_obey_deletion_rescan_invalidation_and_revocation() {
         Err(Error::Denied)
     ));
 }
+
+#[test]
+fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+    const LIMIT: u64 = 100_000_000;
+    let dir = CacheDir::new();
+    // Synthetic opaque payloads sized like the measured modules and leaves.
+    let mut files = Vec::new();
+    for (lang, count, width) in [("java", 3608, 90), ("web", 3334, 90), ("rust", 3332, 92)] {
+        for i in 0..count {
+            let size = match lang {
+                "java" => 913 + usize::from(i % 20 < 3),
+                "web" => 942,
+                _ if i == 0 => 11390,
+                _ if i <= 33 => 35068,
+                _ => 635,
+            };
+            let base = format!("{ROOT}{lang}/");
+            files.push((
+                format!("{base:x<pad$}{i:06}", pad = width - 6),
+                key(lang),
+                size,
+            ));
+        }
+    }
+    for (phase, expected) in [("cold", 10274), ("warm", 0), ("edit", 1)] {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let path = dir.0.clone();
+        let sampler = std::thread::spawn(move || {
+            let mut peak = [0; 3];
+            while !flag.load(Ordering::Relaxed) {
+                let mut total = 0;
+                for entry in std::fs::read_dir(&path).unwrap().flatten() {
+                    let Ok(meta) = entry.metadata() else { continue };
+                    let n = meta.len();
+                    total += n;
+                    match entry.file_name().to_str() {
+                        Some("index-v1.sqlite") => peak[0] = peak[0].max(n),
+                        Some("index-v1.sqlite-journal") => peak[1] = peak[1].max(n),
+                        _ => {}
+                    }
+                }
+                peak[2] = peak[2].max(total);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            peak
+        });
+        let start = Instant::now();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rt = Runtime::open_cached(
+            SCOPE,
+            ROOT,
+            Arc::new(Budget::new(100_000_000)),
+            &dir.0,
+            LIMIT,
+        )
+        .unwrap();
+        for lang in ["java", "web", "rust"] {
+            let n = calls.clone();
+            rt.install(key(lang), 65536, move |_, text, _| {
+                n.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![
+                    text.as_bytes()[0];
+                    text[1..].parse::<usize>().unwrap()
+                ])
+            })
+            .unwrap();
+        }
+        let s = rt.session("reader").unwrap();
+        let c = Cancellation::default();
+        for (batch, chunk) in files.chunks(256).enumerate() {
+            let marker = |i| {
+                if phase == "edit" && batch * 256 + i == 4001usize {
+                    'b'
+                } else {
+                    'a'
+                }
+            };
+            rt.apply(
+                &chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (uri, _, size))| save(uri, &format!("{}{size}", marker(i))))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let rev = s.revision();
+            for (i, (uri, id, size)) in chunk.iter().enumerate() {
+                let f = s.facts(&s.view(id, uri).unwrap(), &c).unwrap();
+                assert_eq!(f.as_slice().len(), *size);
+                assert_eq!(f.as_slice()[0], marker(i) as u8);
+            }
+            rt.release_saved(
+                &s,
+                rev,
+                &chunk.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),
+                &c,
+            )
+            .unwrap();
+        }
+        let stats = rt.cache_stats().unwrap();
+        drop(s);
+        drop(rt);
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+        let peak = sampler.join().unwrap();
+        let count = calls.load(Ordering::Relaxed);
+        println!(
+            "mixed {phase} elapsed={elapsed:?} calls={count} sampled_db_journal_dir={peak:?} {stats:?}"
+        );
+        assert!(
+            peak[2] <= LIMIT
+                && stats.database_bytes <= stats.database_limit
+                && stats.database_limit <= LIMIT / 3
+        );
+        assert_eq!(count, expected);
+        assert_eq!(stats.writes, expected as u64);
+        assert_eq!(stats.hits, (files.len() - expected) as u64);
+        assert_eq!(stats.last_error, None);
+    }
+}

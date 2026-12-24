@@ -57,3 +57,30 @@ fn repeated_events_flush_after_quiet_period_or_hard_deadline() {
     }
     assert_eq!(batch.flush(ms(3300)), Some(Batch::Rescan));
 }
+#[test]
+fn worker_preempts_and_releases_lease_on_idle() {
+    use hyper_lsp_core::Budget;
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    let budget = Arc::new(Budget::new(20));
+    let (tx, rx) = mpsc::channel();
+    let worker = Worker::new(8, budget.clone(), 20, move |key, cancel| {
+        tx.send(key).unwrap();
+        if key == 1 {
+            while !cancel.cancelled() {
+                std::thread::yield_now()
+            }
+        }
+    })
+    .unwrap();
+    worker.push(1, Priority::Background).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    assert!(budget.reserve(1).is_err());
+    worker.push(2, Priority::Jump).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    worker.wait_idle();
+    assert!(budget.reserve(20).is_ok());
+    assert!(worker.needs_rescan());
+}

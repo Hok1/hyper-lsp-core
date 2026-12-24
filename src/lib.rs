@@ -282,13 +282,18 @@ pub fn paginate(r: &Request, mut items: Vec<Item>) -> Page {
             ))
     });
     items.dedup();
+    let (mut page, window) = page_window(r, items.len());
+    page.items = items.drain(window).collect();
+    page
+}
+fn page_window(r: &Request, count: usize) -> (Page, std::ops::Range<usize>) {
     let mut key = r.clone();
     key.request_id.clear();
     key.cursor = None;
     let scope = serde_json::to_string(&key).unwrap();
     let limit = r.limit.unwrap_or(50);
     if !(1..=200).contains(&limit) {
-        return r.page(Status::Error, vec![]);
+        return (r.page(Status::Error, vec![]), 0..0);
     }
     let start = match &r.cursor {
         None => 0,
@@ -296,16 +301,16 @@ pub fn paginate(r: &Request, mut items: Vec<Item>) -> Page {
             .split_once(':')
             .and_then(|(n, k)| (k == scope).then(|| n.parse::<usize>().ok()).flatten())
         {
-            Some(n) if n > 0 && n < items.len() && n % limit == 0 => n,
-            _ => return r.page(Status::Stale, vec![]),
+            Some(n) if n > 0 && n < count && n % limit == 0 => n,
+            _ => return (r.page(Status::Stale, vec![]), 0..0),
         },
     };
-    let end = (start + limit).min(items.len());
-    let mut page = r.page(Status::Ok, items.drain(start..end).collect());
-    if items.len() > start {
+    let end = (start + limit).min(count);
+    let mut page = r.page(Status::Ok, vec![]);
+    if count > end {
         page.next_cursor = Some(format!("{end}:{scope}"))
     }
-    page
+    (page, start..end)
 }
 pub fn byte_offset(text: &str, p: Position) -> Result<usize> {
     let mut start = 0;

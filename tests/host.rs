@@ -130,3 +130,35 @@ fn releasing_one_attachment_preserves_another_session() {
             .starts_with("class Caller")
     );
 }
+#[test]
+#[cfg(feature = "disk")]
+fn scoped_disk_reads_reject_traversal_and_links() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("hyper-root-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(dir.join("private"), "secret").unwrap();
+    fs::write(root.join("safe file"), "safe").unwrap();
+    let scope = ReadRoot::open(&root).unwrap();
+    assert_eq!(&*scope.read("safe file", 4).unwrap(), "safe");
+    assert_eq!(scope.read("safe file", 3), Err(Error::BudgetExceeded));
+    assert!(scope.read("../private", 32).is_err());
+    assert!(scope.read(dir.join("private"), 32).is_err());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&dir, root.join("link")).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .current_dir(&root)
+            .args(["/d", "/c", "mklink", "/J", "link", ".."])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    assert!(scope.read("link/private", 32).is_err());
+    drop(scope);
+    #[cfg(windows)]
+    fs::remove_dir(root.join("link")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -114,3 +114,102 @@ impl<K: Ord> Events<K> {
         })
     }
 }
+use std::sync::{Condvar, Mutex};
+struct Work<K> {
+    queue: Queue<K>,
+    stop: bool,
+}
+/// One explicitly started worker. Jobs must cooperate with cancellation.
+/// Missed or interrupted work is signalled through needs_rescan.
+pub struct Worker<K> {
+    state: Arc<(Mutex<Work<K>>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl<K: Ord + Clone + Send + 'static> Worker<K> {
+    pub fn new(
+        capacity: usize,
+        budget: Arc<Budget>,
+        bytes: usize,
+        mut job: impl FnMut(K, &Cancellation) + Send + 'static,
+    ) -> Result<Self> {
+        let state = Arc::new((
+            Mutex::new(Work {
+                queue: Queue::new(capacity),
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("hyper-index".into())
+            .spawn(move || {
+                let (lock, wake) = &*shared;
+                let mut work = lock.lock().unwrap();
+                loop {
+                    while !work.stop && work.queue.pending.is_empty() {
+                        work = wake.wait(work).unwrap()
+                    }
+                    if work.stop {
+                        return;
+                    }
+                    let (key, cancel) = work.queue.start().unwrap();
+                    drop(work);
+                    let outcome = budget.reserve(bytes).map(|_lease| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(key, &cancel)))
+                    });
+                    work = lock.lock().unwrap();
+                    work.queue.active = None;
+                    if cancel.cancelled() || outcome.is_err() {
+                        work.queue.overflow = true
+                    }
+                    if matches!(outcome, Ok(Err(_))) {
+                        work.stop = true;
+                        work.queue.overflow = true
+                    }
+                    wake.notify_all();
+                }
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            state,
+            thread: Some(thread),
+        })
+    }
+    pub fn push(&self, key: K, priority: Priority) -> Result<()> {
+        let mut work = self.state.0.lock().unwrap();
+        if work.stop {
+            return Err(Error::Unavailable);
+        }
+        work.queue.push(key, priority)?;
+        self.state.1.notify_all();
+        Ok(())
+    }
+    pub fn wait_idle(&self) {
+        let (lock, wake) = &*self.state;
+        let mut work = lock.lock().unwrap();
+        while !work.stop && (!work.queue.pending.is_empty() || work.queue.active.is_some()) {
+            work = wake.wait(work).unwrap()
+        }
+    }
+    pub fn needs_rescan(&self) -> bool {
+        self.state.0.lock().unwrap().queue.needs_rescan()
+    }
+    pub fn take_rescan(&self) -> bool {
+        let mut w = self.state.0.lock().unwrap();
+        std::mem::take(&mut w.queue.overflow)
+    }
+}
+impl<K> Drop for Worker<K> {
+    fn drop(&mut self) {
+        let mut w = self.state.0.lock().unwrap();
+        w.stop = true;
+        if let Some((_, token)) = &w.queue.active {
+            token.cancel()
+        }
+        self.state.1.notify_all();
+        drop(w);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

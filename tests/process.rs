@@ -128,3 +128,183 @@ fn cancel_while_provider_is_busy() {
     .unwrap();
     assert!(String::from_utf8(out).unwrap().contains("-32800"));
 }
+fn rpc(
+    provider: &dyn hyper_lsp_core::LanguageProvider,
+    caps: Value,
+    calls: Vec<(&str, Value)>,
+) -> Vec<Value> {
+    use hyper_lsp_core::*;
+    let mut input = vec![];
+    for (i, (method, params)) in std::iter::once(("initialize", json!({"capabilities":caps})))
+        .chain(calls)
+        .chain([("shutdown", Value::Null), ("exit", Value::Null)])
+        .enumerate()
+    {
+        let mut msg = json!({"jsonrpc":"2.0","method":method,"params":params});
+        if method != "exit" {
+            msg["id"] = json!(i)
+        }
+        let body = msg.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+    }
+    let mut out = vec![];
+    protocol::serve(
+        provider,
+        &conformance::fixture_host().1,
+        "S1",
+        input.as_slice(),
+        &mut out,
+    )
+    .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .split("Content-Length: ")
+        .skip(1)
+        .map(|v| serde_json::from_str(v.split_once("\r\n\r\n").unwrap().1).unwrap())
+        .collect()
+}
+struct Navigation;
+impl hyper_lsp_core::LanguageProvider for Navigation {
+    fn describe(&self) -> hyper_lsp_core::Description {
+        use hyper_lsp_core::{Operation::*, conformance};
+        let mut desc = conformance::fixture_host().0.describe();
+        desc.operations = vec![
+            Definition,
+            Implementation,
+            TypeDefinition,
+            References,
+            DocumentSymbol,
+            WorkspaceSymbol,
+            Hover,
+        ];
+        desc
+    }
+    fn attach(
+        &self,
+        _: &str,
+        _: Value,
+        _: usize,
+    ) -> hyper_lsp_core::Result<hyper_lsp_core::Handle> {
+        Ok(hyper_lsp_core::conformance::fixture_host().1)
+    }
+    fn query(
+        &self,
+        _: &hyper_lsp_core::Handle,
+        r: &hyper_lsp_core::Request,
+        _: &hyper_lsp_core::Cancellation,
+        send: &mut dyn FnMut(hyper_lsp_core::Page),
+    ) {
+        use hyper_lsp_core::*;
+        if r.operation == Operation::References {
+            assert_eq!(r.include_declaration, Some(false))
+        }
+        if r.operation == Operation::WorkspaceSymbol {
+            assert_eq!(r.query.as_deref(), Some("run"));
+            assert!(r.document.is_none())
+        }
+        let mut items = conformance::fixture_host().0.targets;
+        items[0].detail = Some("run()".into());
+        if r.operation == Operation::DocumentSymbol {
+            items[0].uri = r.document.as_ref().unwrap().uri.clone()
+        }
+        let mut alt = items[0].clone();
+        alt.confidence = Confidence::Inferred;
+        items.push(alt);
+        send(r.page(Status::Ok, items))
+    }
+}
+#[test]
+fn standard_clients_get_typed_results_and_confirmed_locations() {
+    let params = json!({"textDocument":fixture()["request"]["document"],"position":fixture()["request"]["position"],"context":{"includeDeclaration":false}});
+    let out = rpc(
+        &Navigation,
+        json!({}),
+        vec![
+            ("textDocument/implementation", params.clone()),
+            ("textDocument/typeDefinition", params.clone()),
+            ("textDocument/references", params.clone()),
+            ("textDocument/hover", params.clone()),
+            ("textDocument/documentSymbol", params),
+            ("workspace/symbol", json!({"query":"run"})),
+        ],
+    );
+    assert_eq!(out[0]["result"]["capabilities"]["referencesProvider"], true);
+    for row in &out[1..4] {
+        assert_eq!(row["result"].as_array().unwrap().len(), 1)
+    }
+    assert_eq!(
+        out[4]["result"]["contents"],
+        json!({"kind":"plaintext","value":"run()"})
+    );
+    assert_eq!(out[5]["result"][0]["kind"], 6);
+    assert_eq!(
+        out[6]["result"][0]["location"]["uri"],
+        "file:///fixture/Api.java"
+    );
+}
+#[test]
+fn candidates_are_opt_in_h1_pages() {
+    let args = fixture()["request"].clone();
+    let disabled = rpc(
+        &Navigation,
+        json!({}),
+        vec![("hyper/candidates", args.clone())],
+    );
+    assert_eq!(disabled[1]["error"]["code"], -32601);
+    let enabled = rpc(
+        &Navigation,
+        json!({"experimental":{"hyper/candidates":true}}),
+        vec![("hyper/candidates", args)],
+    );
+    assert_eq!(
+        enabled[0]["result"]["capabilities"]["experimental"]["hyper/candidates"],
+        true
+    );
+    assert_eq!(enabled[1]["result"]["items"][1]["confidence"], "inferred");
+    assert_eq!(enabled[1]["result"]["requestId"], "r1");
+}
+#[test]
+fn routes_adapter_limits_to_negotiated_snapshot() {
+    use hyper_lsp_core::*;
+    let mut input = vec![];
+    let mut r = fixture()["request"].clone();
+    r["operation"] = "routes".into();
+    r["query"] = "/users".into();
+    for msg in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"experimental":{"hyper/routes":true}}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"hyper/routes","params":r}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ] {
+        let body = msg.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+    }
+    let mut output = vec![];
+    protocol::serve_with_routes(
+        &Navigation,
+        &conformance::fixture_host().1,
+        "S1",
+        input.as_slice(),
+        &mut output,
+        &|_, _| {
+            let mut routes: Vec<Route> =
+                serde_json::from_value(fixture()["routes"].clone()).unwrap();
+            let mut foreign = routes[0].clone();
+            foreign.workspace_id = "W2".into();
+            routes.push(foreign);
+            Ok(routes)
+        },
+    )
+    .unwrap();
+    let raw = String::from_utf8(output).unwrap();
+    let result: Value = serde_json::from_str(
+        raw.split("Content-Length: ")
+            .nth(2)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(result["result"]["items"], fixture()["routes"]);
+}

@@ -150,6 +150,8 @@ impl std::ops::Deref for Handle {
 }
 #[derive(Default)]
 struct State {
+    #[cfg(feature = "sqlite")]
+    index: Option<std::sync::Mutex<index::Index>>,
     listeners: Vec<std::sync::mpsc::SyncSender<Applied>>,
     revision: u64,
     base: BTreeMap<String, Arc<str>>,
@@ -162,6 +164,18 @@ pub struct MemoryHost {
     state: RwLock<State>,
 }
 impl MemoryHost {
+    #[cfg(feature = "sqlite")]
+    pub fn indexed(
+        root: &str,
+        bytes: usize,
+        base: BTreeMap<String, Arc<str>>,
+        db: index::Index,
+    ) -> Result<Self> {
+        let revision = db.snapshot()?.revision;
+        let mut host = Self::new(root, bytes, revision, base);
+        host.state.get_mut().unwrap().index = Some(std::sync::Mutex::new(db));
+        Ok(host)
+    }
     /// Inject only trusted, explicitly authorized external snapshots.
     pub fn with_dependencies(mut self, mut grants: BTreeMap<String, Arc<str>>) -> Self {
         grants.retain(|key, _| !key.starts_with(&self.root));
@@ -197,6 +211,47 @@ impl MemoryHost {
     }
 }
 impl HostServices for MemoryHost {
+    #[cfg(feature = "sqlite")]
+    fn submit(&self, expected: u64, changes: &[Replacement], cancel: &Cancellation) -> Result<u64> {
+        let mut state = self.state.write().unwrap();
+        if state.index.is_none() {
+            return Err(Error::Unavailable);
+        }
+        if state.revision != expected {
+            return Err(Error::Stale);
+        }
+        for change in changes {
+            self.check(&change.uri)?;
+            if !change.facts.is_empty() && !state.base.contains_key(&change.uri) {
+                return Err(Error::Missing);
+            }
+            for fact in &change.facts {
+                match fact {
+                    Fact::Symbol { item, .. } if item.uri != change.uri => {
+                        return Err(Error::Denied);
+                    }
+                    Fact::Route(r) if r.uri != change.uri => return Err(Error::Denied),
+                    _ => {}
+                }
+            }
+        }
+        let revision = state
+            .index
+            .as_mut()
+            .unwrap()
+            .get_mut()
+            .unwrap()
+            .replace(expected, changes, cancel)?;
+        state.revision = revision;
+        let event = Applied {
+            revision,
+            pending: false,
+        };
+        state
+            .listeners
+            .retain(|tx| tx.try_send(event.clone()).is_ok());
+        Ok(revision)
+    }
     fn read_dependency(&self, uri: &str) -> Result<Arc<str>> {
         self.dependencies.get(uri).cloned().ok_or(Error::Denied)
     }
@@ -278,28 +333,72 @@ impl HostServices for MemoryHost {
                 _ => {}
             }
         }
-        let mut dirty = false;
+        // Stage only the affected paths. Publish after the database has committed.
+        let mut delta: BTreeMap<String, Option<Arc<str>>> = BTreeMap::new();
         for change in changes {
             match change {
-                Change::Deleted { uri } => dirty |= s.base.remove(uri).is_some(),
+                Change::Deleted { uri } => {
+                    delta.insert(uri.clone(), None);
+                }
+                Change::Saved { uri, text } => {
+                    delta.insert(uri.clone(), Some(text.clone()));
+                }
                 Change::Renamed { old, uri } if old != uri => {
-                    if let Some(text) = s.base.remove(old) {
-                        s.base.insert(uri.clone(), text);
-                        dirty = true;
+                    if let Some(text) = delta
+                        .get(old)
+                        .cloned()
+                        .unwrap_or_else(|| s.base.get(old).cloned())
+                    {
+                        delta.insert(old.clone(), None);
+                        delta.insert(uri.clone(), Some(text));
                     }
                 }
-                Change::Rescan { files } if files != &s.base => {
-                    s.base = files.clone();
-                    dirty = true;
-                }
-                Change::Saved { uri, text } if s.base.get(uri) != Some(text) => {
-                    s.base.insert(uri.clone(), text.clone());
-                    dirty = true;
+                Change::Rescan { files } => {
+                    delta.clear();
+                    for uri in s.base.keys() {
+                        if !files.contains_key(uri) {
+                            delta.insert(uri.clone(), None);
+                        }
+                    }
+                    for (uri, text) in files {
+                        if s.base.get(uri) != Some(text) {
+                            delta.insert(uri.clone(), Some(text.clone()));
+                        }
+                    }
                 }
                 _ => {}
             }
         }
-        s.revision += u64::from(dirty);
+        delta.retain(|uri, text| s.base.get(uri) != text.as_ref());
+        let dirty = !delta.is_empty();
+        if dirty {
+            let expected = s.revision;
+            let next = expected.checked_add(1).ok_or(Error::Invalid)?;
+            #[cfg(feature = "sqlite")]
+            if let Some(db) = &mut s.index {
+                let removed: Vec<_> = delta
+                    .keys()
+                    .map(|uri| Replacement {
+                        uri: uri.clone(),
+                        facts: vec![],
+                    })
+                    .collect();
+                db.get_mut()
+                    .unwrap()
+                    .replace(expected, &removed, &Cancellation::default())?;
+            }
+            for (uri, text) in delta {
+                match text {
+                    Some(text) => {
+                        s.base.insert(uri, text);
+                    }
+                    None => {
+                        s.base.remove(&uri);
+                    }
+                }
+            }
+            s.revision = next;
+        }
         s.overlays = edits;
         let event = Applied {
             revision: s.revision,
@@ -316,5 +415,58 @@ impl HostServices for MemoryHost {
             .unwrap()
             .overlays
             .retain(|(id, _), _| session.is_some_and(|s| s != id))
+    }
+}
+#[cfg(feature = "disk")]
+pub struct ReadRoot(cap_std::fs::Dir);
+#[cfg(feature = "disk")]
+impl ReadRoot {
+    /// Only the host may authorize the initial directory.
+    pub fn open(root: &std::path::Path) -> Result<Self> {
+        cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+            .map(Self)
+            .map_err(|_| Error::Denied)
+    }
+    pub fn read(&self, relative: impl AsRef<std::path::Path>, limit: usize) -> Result<Arc<str>> {
+        use std::io::Read;
+        let path = relative.as_ref();
+        let mut prefix = std::path::PathBuf::new();
+        for component in path.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(Error::Denied);
+            };
+            if name.to_string_lossy().contains(':') {
+                return Err(Error::Denied);
+            }
+            prefix.push(name);
+            let meta = self
+                .0
+                .symlink_metadata(&prefix)
+                .map_err(|_| Error::Denied)?;
+            if meta.is_symlink() {
+                return Err(Error::Denied);
+            }
+        }
+        if !self.0.metadata(path).map_err(|_| Error::Missing)?.is_file() {
+            return Err(Error::Denied);
+        }
+        let file = self.0.open(path).map_err(|_| Error::Denied)?;
+        let meta = file.metadata().map_err(|_| Error::Unavailable)?;
+        if !meta.is_file() {
+            return Err(Error::Denied);
+        }
+        if meta.len() > limit as u64 {
+            return Err(Error::BudgetExceeded);
+        }
+        let mut bytes = Vec::new();
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Unavailable)?;
+        if bytes.len() > limit {
+            return Err(Error::BudgetExceeded);
+        }
+        String::from_utf8(bytes)
+            .map(Arc::from)
+            .map_err(|_| Error::Invalid)
     }
 }

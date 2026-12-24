@@ -93,6 +93,19 @@ impl State {
                 .remove(&(provider.clone(), uri.into(), session.cloned()));
         }
     }
+    fn evict_one(&mut self) -> bool {
+        let Some(victim) = self
+            .slots
+            .values_mut()
+            .filter(|s| s.facts.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
+            .min_by_key(|s| s.used)
+        else {
+            return false;
+        };
+        victim.facts = None;
+        true
+    }
+
     fn reserve(&mut self, budget: &Budget, bytes: usize) -> Result<Lease> {
         if self.revoked {
             return Err(Error::Denied);
@@ -104,14 +117,37 @@ impl State {
             if let Ok(lease) = budget.reserve(bytes) {
                 return Ok(lease);
             }
-            let victim = self
-                .slots
-                .values_mut()
-                .filter(|s| s.facts.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
-                .min_by_key(|s| s.used)
-                .ok_or(Error::BudgetExceeded)?;
-            victim.facts = None;
+            if !self.evict_one() {
+                return budget.peers.reclaim(budget, bytes);
+            }
         }
+    }
+}
+
+// Per-budget membership only. A budget may outlive every runtime it served.
+// Never wait for a second workspace while holding the requesting workspace.
+#[derive(Default)]
+pub(crate) struct CachePeers(Mutex<Vec<Weak<Mutex<State>>>>);
+impl CachePeers {
+    fn register(&self, state: &Arc<Mutex<State>>) {
+        let mut peers = self.0.lock().unwrap();
+        peers.retain(|peer| peer.strong_count() != 0);
+        peers.push(Arc::downgrade(state));
+    }
+
+    fn reclaim(&self, budget: &Budget, bytes: usize) -> Result<Lease> {
+        let peers = self.0.lock().unwrap().clone();
+        for peer in peers {
+            let Some(peer) = peer.upgrade() else { continue };
+            let Ok(mut state) = peer.try_lock() else {
+                continue;
+            };
+            while budget.capacity() - budget.in_use() < bytes && state.evict_one() {}
+            if let Ok(lease) = budget.reserve(bytes) {
+                return Ok(lease);
+            }
+        }
+        Err(Error::BudgetExceeded)
     }
 }
 /// Trusted writer for one workspace, worktree and authorization domain.
@@ -143,11 +179,13 @@ impl Runtime {
         if scope.is_empty() || !root.ends_with('/') {
             return Err(Error::Invalid);
         }
+        let state = Arc::default();
+        budget.peers.register(&state);
         Ok(Self {
             scope: scope.to_owned(),
             host: Arc::new(MemoryHost::new(root, 0, 0, BTreeMap::new())),
             budget,
-            state: Arc::default(),
+            state,
             ready: Arc::default(),
         })
     }

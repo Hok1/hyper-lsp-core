@@ -79,6 +79,7 @@ pub struct Replacement {
     pub facts: Vec<Fact>,
 }
 pub struct Budget {
+    pub(crate) peers: crate::shared::CachePeers,
     capacity: usize,
     peak: std::sync::atomic::AtomicUsize,
     denials: std::sync::atomic::AtomicUsize,
@@ -104,6 +105,7 @@ impl Budget {
     }
     pub fn new(bytes: usize) -> Self {
         Self {
+            peers: Default::default(),
             capacity: bytes,
             peak: 0.into(),
             denials: 0.into(),

@@ -294,7 +294,7 @@ impl Index {
 /// Only pass registered private application cache directories, never source paths.
 pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
     use std::fs;
-    let mut total = 0;
+    let mut total = 0u64;
     let mut entries = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for dir in dirs {
@@ -315,39 +315,39 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
             .open(marker)
             .map_err(|_| Error::Unavailable)?;
         let idle = lock.try_lock().is_ok();
-        if idle && dir.join("index-v1.sqlite").exists() {
-            let path = dir.join("index-v1.sqlite");
-            let recognized =
-                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .and_then(|db| {
-                        db.query_row(
-                    "SELECT user_version,revision,workspace FROM pragma_user_version,metadata",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                    });
-            if !matches!(recognized, Ok(1)) {
-                return Err(Error::BudgetExceeded);
-            }
-        }
-        let mut bytes = 0;
+        // Count protected files too. Unknown formats, quarantine copies and
+        // orphan journals must never be reclaimed as disposable databases.
+        let mut bytes = 0u64;
         let mut files = Vec::new();
         let mut last = std::time::SystemTime::UNIX_EPOCH;
+        let mut has_database = false;
         for suffix in ["-wal", "-shm", "-journal", ""] {
-            let path = dir.join(format!("index-v1.sqlite{suffix}"));
-            if !path.exists() {
-                continue;
+            let name = format!("index-v1.sqlite{suffix}");
+            for quarantine in [true, false] {
+                let path = if quarantine {
+                    dir.join(format!("{name}.bad"))
+                } else {
+                    dir.join(&name)
+                };
+                let meta = match path.symlink_metadata() {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err(Error::Unavailable),
+                };
+                if !meta.is_file() {
+                    return Err(Error::Denied);
+                }
+                total = total.checked_add(meta.len()).ok_or(Error::BudgetExceeded)?;
+                if quarantine {
+                    continue;
+                }
+                has_database |= suffix.is_empty();
+                last = last.max(meta.modified().map_err(|_| Error::Unavailable)?);
+                bytes += meta.len();
+                files.push(path);
             }
-            let meta = path.symlink_metadata().map_err(|_| Error::Unavailable)?;
-            if !meta.is_file() {
-                return Err(Error::Denied);
-            }
-            last = last.max(meta.modified().map_err(|_| Error::Unavailable)?);
-            bytes += meta.len();
-            files.push(path);
         }
-        total += bytes;
-        if idle && bytes > 0 {
+        if idle && has_database && bytes > 0 {
             entries.push((last, lock, files, bytes))
         }
     }
@@ -355,6 +355,24 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
     for (_, _lock, files, bytes) in entries {
         if total <= limit {
             break;
+        }
+        // Probe only idle victims under pressure. The main file is last;
+        // release the read-only connection before removal on Windows.
+        let recognized = Connection::open_with_flags(
+            files.last().unwrap(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|db| {
+            db.query_row(
+                "SELECT user_version FROM pragma_user_version, metadata
+                 WHERE typeof(revision)='integer' AND typeof(workspace)='text'
+                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        });
+        if !matches!(recognized, Ok(1)) {
+            continue;
         }
         for file in files {
             fs::remove_file(file).map_err(|_| Error::Unavailable)?

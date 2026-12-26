@@ -24,3 +24,22 @@ Only use results after successful traversal and a final revision and cancellatio
 
 Run cargo test --offline --locked -j1 --test manifest and cargo test --offline --locked -j1 --all-features --test persisted_facts nonresident.
 
+
+## Joint text and facts
+
+For a nonresident source, read followed by file_facts runs the authorized host read twice even when SQLite hits. When the same operation consumes both text and analysis, replace both calls at the point of first access.
+
+```rust
+let pair = h.read_with_facts(session_id, &analysis, uri, cancel)?;
+if pair.snapshot.revision != requested_revision {
+    return Err(Error::Stale);
+}
+consume(&pair.snapshot.text, pair.facts.as_slice())?;
+```
+
+Use the same provider configuration and verify any requested document version. Keep the pair alive while using its text. Retaining text independently requires the consumer's own budget. Never cache pairs across a traversal. Keep text-only reads for inputs without an installed analyzer and file_facts for facts-only consumers. An unsupported host returns Unavailable. Do not downgrade an authorization or snapshot error to unverified input.
+
+For Rust navigation pass the pair from the deferred source reader into the leaf decoder. Avoid a preliminary read for the same leaf. If a current document was already loaded, plan its first access separately. Hosted callers restoring a packet against source text can use the same pattern. The API accepts no caller-supplied bytes or digest. Each joint call rechecks the host snapshot. Core still hashes the actual bytes for persistent lookup and computes the in-process fingerprint. An authorized disk reader must retain its own content and path checks.
+
+Windows regression: cargo test --offline --locked --all-features -j1 --test persisted_facts counted_authorized_reads -- --nocapture. The synthetic 183-file fixture counts host callbacks over a real SQLite restart. Its in-memory file service does not measure filesystem or language costs.
+

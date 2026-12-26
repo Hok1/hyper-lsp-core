@@ -832,3 +832,80 @@ fn legacy_four_kib_cache_keeps_authorized_rows_and_page_geometry() {
     let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
     assert_eq!(page, 4096);
 }
+#[test]
+fn batch_revalidates_earlier_rows_and_rejects_private_inputs() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let s = rt.session("a").unwrap();
+    let c = Cancellation::default();
+    let p = key("p");
+    let writer = rt.clone();
+    rt.install(p.clone(), 4096, move |uri, _, _| {
+        if uri == Y {
+            writer.apply(&[save(X, "new")])?;
+        }
+        Ok(vec![1])
+    })
+    .unwrap();
+    rt.apply(&[save(X, "old"), save(Y, "two")]).unwrap();
+    let views = || [s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()];
+    assert!(matches!(s.facts_batch(&views(), &c), Err(Error::Stale)));
+    assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: Document {
+            uri: X.into(),
+            version: 2,
+        },
+        text: "private".into(),
+    }])
+    .unwrap();
+    assert!(matches!(s.facts_batch(&views(), &c), Err(Error::Denied)));
+    rt.apply(&[Change::Close {
+        session: "a".into(),
+        uri: X.into(),
+    }])
+    .unwrap();
+    assert_eq!(s.facts_batch(&views(), &c).unwrap().len(), 2);
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+    rt.invalidate(&p, &[X, Y]).unwrap();
+    rt.revoke();
+}
+
+#[test]
+fn batch_cancellation_and_disk_full_leave_no_prefix() {
+    let dir = CacheDir::new();
+    let rt = Runtime::open_cached(
+        SCOPE,
+        ROOT,
+        Arc::new(Budget::new(2_000_000)),
+        &dir.0,
+        524288,
+    )
+    .unwrap();
+    let s = rt.session("a").unwrap();
+    let p = key("p");
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    rt.install(p.clone(), 300000, move |uri, _, cancel| {
+        if uri == Y && first.swap(false, Ordering::Relaxed) {
+            cancel.cancel();
+        }
+        Ok(vec![1; if uri == Y { 210000 } else { 1 }])
+    })
+    .unwrap();
+    rt.apply(&[save(X, "a"), save(Y, "b")]).unwrap();
+    let views = [s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()];
+    for err in [Error::Cancelled, Error::BudgetExceeded] {
+        assert!(matches!(s.facts_batch(&views,&Cancellation::default()),Err(e) if e==err));
+        assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    }
+    drop(s);
+    drop(rt);
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM shared_facts_v1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

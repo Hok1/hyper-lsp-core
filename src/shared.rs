@@ -45,6 +45,8 @@ struct Slot {
     used: u64,
     owner: Option<std::thread::ThreadId>,
     facts: Option<Arc<Facts>>,
+    #[cfg(all(windows, feature = "sqlite"))]
+    memory_only: bool,
 }
 struct Attachment {
     overlay_epoch: u64,
@@ -523,7 +525,8 @@ impl Session {
 
     /// Resolve 1..=32 saved views in order. New extractions share one FULL
     /// transaction. Busy slots return Conflict instead of waiting in a cycle.
-    /// Existing memory hits keep their original durability (check cache_stats).
+    /// Unpersisted ordinary hits return Unavailable. Reconfirm after release
+    /// or invalidate before retrying. Never count a rejected group as indexed.
     #[cfg(all(windows, feature = "sqlite"))]
     pub fn facts_batch(&self, views: &[View], cancel: &Cancellation) -> Result<Vec<Arc<Facts>>> {
         if views.is_empty() || views.len() > 32 {
@@ -567,6 +570,9 @@ impl Session {
         for view in views {
             self.check(view, &state)?;
         }
+        if state.store.is_none() {
+            return Err(Error::Unavailable);
+        }
         if cancel.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -591,7 +597,9 @@ impl Session {
                 return Err(e);
             }
             for (i, _) in staged {
-                state.slots.get_mut(&views[i].key).unwrap().facts = Some(results[i].clone());
+                let slot = state.slots.get_mut(&views[i].key).unwrap();
+                slot.memory_only = false;
+                slot.facts = Some(results[i].clone());
             }
         }
         Ok(results)
@@ -615,6 +623,10 @@ impl Session {
             let slot = state.slots.get_mut(&view.key).unwrap();
             slot.used = now;
             if let Some(hit) = &slot.facts {
+                #[cfg(all(windows, feature = "sqlite"))]
+                if stage.is_some() && slot.memory_only {
+                    return Err(Error::Unavailable);
+                }
                 return Ok(hit.clone());
             }
             match slot.owner {
@@ -693,6 +705,10 @@ impl Session {
             _lease: lease,
         });
         #[cfg(all(windows, feature = "sqlite"))]
+        {
+            state.slots.get_mut(&view.key).unwrap().memory_only = !persistent;
+        }
+        #[cfg(all(windows, feature = "sqlite"))]
         if let Some(source) = pending {
             if let Some(out) = stage {
                 *out = Some(source);
@@ -706,6 +722,7 @@ impl Session {
                     return Err(e);
                 }
                 store.record(e);
+                state.slots.get_mut(&view.key).unwrap().memory_only = true;
             }
         }
         state.slots.get_mut(&view.key).unwrap().facts = Some(facts.clone());

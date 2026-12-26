@@ -1,0 +1,184 @@
+use hyper_lsp_core::{shared::*, *};
+use std::sync::Arc;
+struct Files;
+impl WorkspaceFiles for Files {
+    fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        for i in 0..10274 {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            f(&format!("file:///w/{i:05}"))?;
+        }
+        Ok(())
+    }
+    fn read(&self, uri: &str) -> Result<Arc<str>> {
+        if uri == "file:///w/10273" {
+            return Ok(format!("{}target", " ".repeat(2 * 1024 * 1024)).into());
+        }
+        if !uri
+            .strip_prefix("file:///w/")
+            .is_some_and(|p| p.len() == 5 && p.parse::<usize>().is_ok_and(|i| i < 10274))
+        {
+            return Err(Error::Missing);
+        }
+        Ok("base".into())
+    }
+}
+#[test]
+fn across_batches() {
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(100_000_000))).unwrap();
+    let a = rt.session("a").unwrap();
+    let b = rt.session("b").unwrap();
+    let c = Cancellation::default();
+    let uri = "file:///w/00000";
+    rt.apply(&[Change::Saved {
+        uri: uri.into(),
+        text: "base".into(),
+    }])
+    .unwrap();
+    rt.release_saved(&a, a.revision(), &[uri], &c).unwrap();
+    for path in [uri, "file:///w/new"] {
+        rt.apply(&[Change::Edit {
+            session: "a".into(),
+            document: Document {
+                uri: path.into(),
+                version: 2,
+            },
+            text: "private".into(),
+        }])
+        .unwrap();
+    }
+    let h = a.handle_with_files(Arc::new(Files));
+    let mut n = 0;
+    let mut hits = 0;
+    h.visit_files("a", h.revision(), &c, &mut |path| {
+        let snap = h.read("a", path)?;
+        n += 1;
+        if snap.text.ends_with("target") {
+            hits += 1
+        }
+        if path == uri {
+            assert_eq!(&*snap.text, "private")
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((n, hits), (10275, 1));
+    let peer = b.handle_with_files(Arc::new(Files));
+    assert_eq!(&*peer.read("b", uri).unwrap().text, "base");
+    assert!(peer.read("b", "file:///w/new").is_err());
+    assert!(peer.read("a", uri).is_err());
+    assert_eq!(
+        h.visit_files("a", h.revision(), &c, &mut |_| {
+            c.cancel();
+            Ok(())
+        }),
+        Err(Error::Cancelled)
+    );
+    rt.revoke();
+    assert!(h.read("a", uri).is_err());
+}
+
+#[test]
+fn repeated_uri_or_changed_generation_invalidates_traversal() {
+    struct Duplicate;
+    impl WorkspaceFiles for Duplicate {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f("file:///w/a")?;
+            f("file:///w/a")
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            Err(Error::Denied)
+        }
+    }
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(4096))).unwrap();
+    let s = rt.session("s").unwrap();
+    let h = s.handle_with_files(Arc::new(Duplicate));
+    let c = Cancellation::default();
+    assert_eq!(
+        h.visit_files("s", h.revision(), &c, &mut |_| Ok(())),
+        Err(Error::Invalid)
+    );
+    let h = s.handle_with_files(Arc::new(Files));
+    assert_eq!(
+        h.visit_files("s", h.revision(), &c, &mut |uri| {
+            rt.apply(&[Change::Saved {
+                uri: uri.into(),
+                text: "changed".into(),
+            }])?;
+            Ok(())
+        }),
+        Err(Error::Stale)
+    );
+    assert!(matches!(h.read("s", "file:///w/00000"), Err(Error::Stale)));
+}
+
+#[test]
+fn hosted_reverse_uses_nonresident_source_and_target() {
+    use hyper_lsp_core::hosted::*;
+    struct Reverse;
+    impl HostedProvider for Reverse {
+        fn relations(
+            &self,
+            h: &Handle,
+            q: &HostedQuery,
+            c: &Cancellation,
+        ) -> HostedResult<Relation> {
+            let s = q.scope();
+            let mut rows = vec![];
+            h.visit_files(&s.session_id, s.revision, c, &mut |uri| {
+                let snap = h.read(&s.session_id, uri)?;
+                if snap.text.ends_with("target") {
+                    let endpoint = |document: Document, start, character, name: &str| Endpoint {
+                        document,
+                        selection: Range {
+                            start: Position {
+                                line: 0,
+                                character: start,
+                            },
+                            end: Position { line: 0, character },
+                        },
+                        symbol_id: name.into(),
+                    };
+                    let start = snap.text.len() as u32 - 6;
+                    rows.push(Relation {
+                        source: endpoint(s.document.clone(), 0, 4, "base"),
+                        target: endpoint(
+                            Document {
+                                uri: uri.into(),
+                                version: snap.version,
+                            },
+                            start,
+                            start + 6,
+                            "target",
+                        ),
+                        kind: RelationKind::ImplementedBy,
+                        confidence: Confidence::Exact,
+                    });
+                }
+                Ok(())
+            })
+            .map_err(|_| Status::Error)?;
+            Ok(Batch::complete(rows))
+        }
+    }
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(100_000_000))).unwrap();
+    let s = rt.session("s").unwrap();
+    let h = s.handle_with_files(Arc::new(Files));
+    assert!(h.list().is_empty());
+    let hosted = Hosted::new(&h, "s", &|| 0, Some(&Reverse));
+    let q = hosted.query(
+        "r",
+        Document {
+            uri: "file:///w/00000".into(),
+            version: 1,
+        },
+        None,
+        1,
+    );
+    let page = hosted.relations(&q, &Cancellation::default());
+    assert!(page.complete);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].target.document.uri, "file:///w/10273");
+    assert!(s.list().is_empty());
+}

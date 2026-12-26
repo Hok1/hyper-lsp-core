@@ -17,3 +17,12 @@ Editor::query(id, document, action, limit) captures a single-use Ticket. Editor:
 
 Before applying, call Editor::revalidate and compare the latest document, host epochs and selection. apply_edits validates expected text and UTF-16 half-open ranges on the original snapshot. It never writes files. Apply one validated edit set in one host transaction. Language providers own semantics. Existing definition, references, implementation, symbols, routes and flat Hover remain H1. Structure and relations remain Hosted.
 
+
+## Complete manifest and reverse queries
+
+Desktop provides shared::WorkspaceFiles for a single authorized worktree snapshot. visit emits each canonical URI once in strictly increasing Rust string order, propagates callback errors and observes cancellation. read rechecks membership, permissions and actual bytes, denying unknown paths. current must track changes unless the host invalidates the session synchronously. Keep links and external dependency grants under host control. Do not bind a manifest from another grant. The snapshot must include all saved sources, including those released from the runtime.
+
+Bind with session.handle_with_files(files). Rebind after revision changes. In a Hosted or editor provider call h.visit_files(session_id, revision, cancel, &mut |uri| { ... Ok(()) }). Use h.read(session_id, uri) inside the callback. Source version 1 denotes a saved input at this revision. A current session overlay takes precedence. Fold language-specific edges or identifiers into bounded pages and drop text promptly. Propagate any traversal failure, discard staged answers on stale or cancelled, never infer project completeness from list(). Old handles without a manifest return Unavailable from visit_files. Use the regular Session for ingest and facts_batch, not the read adapter. Do not change the runtime revision mid-visit.
+
+Core does not guess reverse edges. Providers supply affected URIs to Runtime::invalidate. For project checks map each file to checked, uncertain or failed coverage before asserting completion. A page limit bounds one response, never total project scope. Test with cargo test --offline --locked -j1 --test manifest --test editor and cargo test --offline --locked -j1 --all-features --test persisted_facts.
+

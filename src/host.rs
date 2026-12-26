@@ -167,6 +167,16 @@ pub trait HostServices: Send + Sync {
     fn progress(&self, _done: u64, _total: u64) {}
     fn log(&self, _message: &str) {}
     fn list(&self) -> Vec<String>;
+    /// Complete authorized manifest at one revision. Discard all results on error.
+    fn visit_files(
+        &self,
+        _session: &str,
+        _revision: u64,
+        _cancel: &Cancellation,
+        _visit: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        Err(Error::Unavailable)
+    }
     fn subscribe(&self) -> Result<std::sync::mpsc::Receiver<Applied>>;
     fn read(&self, session: &str, uri: &str) -> Result<Snapshot>;
     fn revision(&self) -> u64;

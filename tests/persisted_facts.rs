@@ -566,6 +566,13 @@ fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
         let s = rt.session("a").unwrap();
         read(&s, &p, X).unwrap();
         assert_eq!(rt.cache_stats().unwrap().writes, 1);
+        rt.apply(&[save(Y, "second file")]).unwrap();
+        s.facts_batch(
+            &[s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()],
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(rt.cache_stats().unwrap().writes, 2);
         std::process::exit(73);
     }
     let dir = CacheDir::new();
@@ -934,4 +941,31 @@ fn batch_cancellation_and_disk_full_leave_no_prefix() {
             .unwrap(),
         0
     );
+}
+#[test]
+fn failed_single_write_is_not_a_durable_batch_hit() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let s = rt.session("a").unwrap();
+    let p = key("p");
+    install(&rt, p.clone(), &Arc::new(AtomicUsize::new(0)));
+    rt.apply(&[save(X, "alpha")]).unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let view = s.view(&p, X).unwrap();
+    let c = Cancellation::default();
+    let hot = s.facts(&view, &c).unwrap();
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    assert!(Arc::ptr_eq(&hot, &s.facts(&view, &c).unwrap()));
+    assert!(matches!(
+        s.facts_batch(&[view], &c),
+        Err(Error::Unavailable)
+    ));
+    rt.invalidate(&p, &[X]).unwrap();
+    let fresh = s.view(&p, X).unwrap();
+    for _ in 0..2 {
+        s.facts_batch(std::slice::from_ref(&fresh), &c).unwrap();
+    }
+    assert_eq!(rt.cache_stats().unwrap().writes, 1);
 }

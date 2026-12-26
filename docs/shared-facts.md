@@ -105,3 +105,9 @@ Windows x64 定向复验
 cargo test --locked --no-default-features -j1 --test shared_facts
 cargo test --locked --all-features -j1 --test shared_facts --test persisted_facts
 ```
+
+## 已保存文件批写（v0.1.4）
+
+Windows x64 启用 sqlite 后，使用 session.facts_batch(&views, &cancel) 按输入顺序取得结果。每组传入同一会话的 1 至 32 个不同已保存视图。新提取的事实在同一个 FULL 事务内提交，提交前重新验证整组。提取时不持有工作区锁。预留额度和 disk / 3 主库上限保持不变。新共享库使用 8 KiB 页，已有 4 KiB 库保持原页大小。若旧库空间不足，可在宿主受控的新授权缓存目录内重新确认源码并重建，遵守全局配额。
+
+成功后消费结果并释放引用，再按需调用 release_saved。组间有独立的提交边界。遇到占用、取消、过期、草稿、仅内存命中或写入失败，不能把失败组计为完整。普通 facts 仍可在磁盘失败时返回内存结果，此时批写返回 Unavailable。恢复持久化后，释放并重新确认源码或显式失效后重试。全量交付前还需核对清单代次和覆盖范围。

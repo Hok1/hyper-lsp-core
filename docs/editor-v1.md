@@ -26,3 +26,10 @@ Bind with session.handle_with_files(files). Rebind after revision changes. In a 
 
 Core does not guess reverse edges. Providers supply affected URIs to Runtime::invalidate. For project checks map each file to checked, uncertain or failed coverage before asserting completion. A page limit bounds one response, never total project scope. Test with cargo test --offline --locked -j1 --test manifest --test editor and cargo test --offline --locked -j1 --all-features --test persisted_facts.
 
+
+### Manifest capability
+
+On 85f05885, only the caller that attached the manifest knows it was required. Keep that flag until the host and any decorators support has_manifest(). The default is false. Session::handle_with_files always returns true, even if opening the first page fails or the grant was revoked. Forward has_manifest and visit_files together. The flag describes binding, never permission or successful coverage.
+
+For Web, Java and Rust, try visit_files. Only consider a legacy inventory after Unavailable **before any callback**, when both has_manifest() and any caller requirement are false and the legacy caller independently guarantees complete inputs. Otherwise propagate failure and discard the traversal. Never claim completeness from a resident subset. Host adapters must propagate callback errors.
+

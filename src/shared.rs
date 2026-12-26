@@ -850,6 +850,9 @@ impl BoundFiles {
     }
 }
 impl HostServices for BoundFiles {
+    fn has_manifest(&self) -> bool {
+        true
+    }
     fn reserve(&self, n: usize) -> Result<Lease> {
         self.session.reserve(n)
     }

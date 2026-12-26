@@ -167,6 +167,12 @@ pub trait HostServices: Send + Sync {
     fn progress(&self, _done: u64, _total: u64) {}
     fn log(&self, _message: &str) {}
     fn list(&self) -> Vec<String>;
+    /// Whether a complete manifest was explicitly bound, independent of its
+    /// health. Forward this together with visit_files in host decorators.
+    /// Never substitute list() for a failed bound traversal.
+    fn has_manifest(&self) -> bool {
+        false
+    }
     /// Complete authorized manifest at one revision. Discard all results on error.
     fn visit_files(
         &self,

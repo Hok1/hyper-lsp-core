@@ -182,3 +182,45 @@ fn hosted_reverse_uses_nonresident_source_and_target() {
     assert_eq!(page.items[0].target.document.uri, "file:///w/10273");
     assert!(s.list().is_empty());
 }
+
+#[test]
+fn binding_is_explicit_even_before_first_callback_or_after_revocation() {
+    struct Failed;
+    impl WorkspaceFiles for Failed {
+        fn visit(&self, _: &Cancellation, _: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            Err(Error::Unavailable)
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            Err(Error::Unavailable)
+        }
+    }
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(4096))).unwrap();
+    let s = rt.session("s").unwrap();
+    let legacy = s.handle();
+    let bound = s.handle_with_files(Arc::new(Failed));
+    assert!(!legacy.has_manifest());
+    for h in [&legacy, &bound] {
+        assert_eq!(
+            h.visit_files(
+                "s",
+                h.revision(),
+                &Cancellation::default(),
+                &mut |_| panic!()
+            ),
+            Err(Error::Unavailable)
+        );
+    }
+    assert!(bound.has_manifest());
+    rt.revoke();
+    assert!(bound.has_manifest());
+    assert!(
+        bound
+            .visit_files(
+                "s",
+                bound.revision(),
+                &Cancellation::default(),
+                &mut |_| panic!()
+            )
+            .is_err()
+    );
+}

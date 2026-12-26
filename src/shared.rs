@@ -18,11 +18,15 @@ pub struct Analysis {
     pub version: u32,
     pub config: String,
 }
+#[path = "shared_elastic.rs"]
+mod elastic;
+use elastic::Extraction;
+pub use elastic::FactWriter;
 type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;
 struct Analyzer {
     id: Analysis,
     bytes: usize,
-    extract: Box<Extract>,
+    extract: Extraction,
 }
 /// Immutable provider-owned bytes. Holding the Arc pins its lease.
 pub struct Facts {
@@ -423,6 +427,9 @@ impl Runtime {
         bytes: usize,
         extract: impl Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Result<()> {
+        self.register(id, bytes, Extraction::Fixed(Box::new(extract)))
+    }
+    fn register(&self, id: Analysis, bytes: usize, extract: Extraction) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.revoked {
             return Err(Error::Denied);
@@ -434,11 +441,7 @@ impl Runtime {
         state.slots.retain(|(p, _, _), _| p != &id.provider);
         let previous = state.analyzers.insert(
             id.provider.clone(),
-            Arc::new(Analyzer {
-                id,
-                bytes,
-                extract: Box::new(extract),
-            }),
+            Arc::new(Analyzer { id, bytes, extract }),
         );
         drop(state);
         drop(previous);
@@ -690,18 +693,21 @@ impl Session {
                 if cancel.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let store = state.store.as_mut().ok_or(Error::Unavailable)?;
-                if let Some(data) = store.load(
-                    &analyzer.id,
+                if state.store.is_none() {
+                    return Err(Error::Unavailable);
+                }
+                if let Some(data) = state.load_facts(
+                    &self.rt.budget,
+                    &analyzer,
                     &view.key.1,
                     &source,
-                    analyzer.bytes.saturating_sub(std::mem::size_of::<Facts>()),
-                ) {
+                    &mut lease,
+                )? {
                     return Ok(data);
                 }
                 pending = Some(source);
             }
-            (analyzer.extract)(&view.key.1, &snap.text, cancel)
+            analyzer.run(&self.rt, &view.key.1, &snap.text, cancel, &mut lease)
         }));
 
         let mut state = self.rt.state.lock().unwrap();
@@ -896,14 +902,7 @@ impl BoundFiles {
             {
                 let mut state = rt.state.lock().unwrap();
                 self.validate(&state, c)?;
-                state.store.as_mut().and_then(|store| {
-                    store.load(
-                        id,
-                        uri,
-                        &source,
-                        analyzer.bytes.saturating_sub(std::mem::size_of::<Facts>()),
-                    )
-                })
+                state.load_facts(&rt.budget, &analyzer, uri, &source, &mut lease)?
             }
             #[cfg(not(all(windows, feature = "sqlite")))]
             {
@@ -916,7 +915,7 @@ impl BoundFiles {
         let data = match cached {
             Some(data) => data,
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (analyzer.extract)(uri, &text, c)
+                analyzer.run(rt, uri, &text, c, &mut lease)
             }))
             .map_err(|_| Error::Unavailable)??,
         };

@@ -1,0 +1,193 @@
+//! Lease-aware output for dynamically sized file-local analysis.
+use super::*;
+use std::io;
+
+type Elastic = dyn Fn(&str, &str, &Cancellation, &mut FactWriter<'_>) -> Result<()> + Send + Sync;
+pub(super) enum Extraction {
+    Fixed(Box<Extract>),
+    Elastic(Box<Elastic>),
+}
+
+/// One extraction. Scratch leases are independent of the returned payload.
+/// Reserve scratch before building temporary state and drop it when freed.
+/// Any failed reservation or write aborts publication, even if ignored.
+pub struct FactWriter<'a> {
+    rt: &'a Runtime,
+    cancel: &'a Cancellation,
+    lease: &'a mut Lease,
+    bytes: Vec<u8>,
+    failure: Option<Error>,
+}
+impl FactWriter<'_> {
+    fn fail<T>(&mut self, error: Error) -> Result<T> {
+        Err(self.failure.get_or_insert(error).clone())
+    }
+    fn check(&mut self) -> Result<()> {
+        if let Some(e) = &self.failure {
+            return Err(e.clone());
+        }
+        if self.cancel.cancelled() {
+            return self.fail(Error::Cancelled);
+        }
+        Ok(())
+    }
+    /// Reserve concurrent temporary workspace, excluding the encoded output.
+    pub fn scratch(&mut self, bytes: usize) -> Result<Lease> {
+        self.check()?;
+        let result = self
+            .rt
+            .state
+            .lock()
+            .unwrap()
+            .reserve(&self.rt.budget, bytes);
+        result.or_else(|e| self.fail(e))
+    }
+    /// Absolute capacity. A known encoded length avoids growth copies.
+    pub fn reserve_output(&mut self, total: usize) -> Result<()> {
+        self.grow(total, total)
+    }
+    fn grow(&mut self, total: usize, preferred: usize) -> Result<()> {
+        self.check()?;
+        if total <= self.bytes.capacity() {
+            return Ok(());
+        }
+        // Both buffers are live during growth. Keep both charged until the
+        // old allocation is gone, then move the new lease into Facts.
+        let Some(cost) = total.checked_add(std::mem::size_of::<Facts>()) else {
+            return self.fail(Error::BudgetExceeded);
+        };
+        // Speculative spare capacity must never evict another file or
+        // prevent an otherwise affordable write.
+        let spare = if preferred > total {
+            preferred
+                .checked_add(std::mem::size_of::<Facts>())
+                .and_then(|n| self.rt.budget.reserve(n).ok())
+        } else {
+            None
+        };
+        let (total, lease) = match spare {
+            Some(lease) => (preferred, lease),
+            None => (total, self.scratch(cost)?),
+        };
+        let mut next = Vec::new();
+        if next.try_reserve_exact(total).is_err() {
+            return self.fail(Error::BudgetExceeded);
+        }
+        next.extend_from_slice(&self.bytes);
+        self.bytes = next;
+        *self.lease = lease;
+        Ok(())
+    }
+    pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check()?;
+        let Some(required) = self.bytes.len().checked_add(bytes.len()) else {
+            return self.fail(Error::BudgetExceeded);
+        };
+        if required > self.bytes.capacity() {
+            let preferred = required.max(
+                self.bytes
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(required.saturating_add(256 * 1024)),
+            );
+            self.grow(required, preferred)?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+impl io::Write for FactWriter<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.append(b)
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.check().map_err(|e| io::Error::other(format!("{e:?}")))
+    }
+}
+impl Runtime {
+    /// Opt in to leased streaming output. Same cancellation and reentrancy
+    /// rules as install. The provider still accounts for opaque parser memory.
+    pub fn install_elastic(
+        &self,
+        id: Analysis,
+        extract: impl Fn(&str, &str, &Cancellation, &mut FactWriter<'_>) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
+        self.register(
+            id,
+            std::mem::size_of::<Facts>(),
+            Extraction::Elastic(Box::new(extract)),
+        )
+    }
+}
+impl Analyzer {
+    pub(super) fn run(
+        &self,
+        rt: &Runtime,
+        uri: &str,
+        text: &str,
+        c: &Cancellation,
+        lease: &mut Lease,
+    ) -> Result<Vec<u8>> {
+        match &self.extract {
+            Extraction::Fixed(f) => f(uri, text, c),
+            Extraction::Elastic(f) => {
+                let mut out = FactWriter {
+                    rt,
+                    cancel: c,
+                    lease,
+                    bytes: Vec::new(),
+                    failure: None,
+                };
+                let result = f(uri, text, c, &mut out);
+                out.check()?;
+                result?;
+                Ok(out.bytes)
+            }
+        }
+    }
+}
+#[cfg(all(windows, feature = "sqlite"))]
+impl State {
+    pub(super) fn load_facts(
+        &mut self,
+        budget: &Budget,
+        analyzer: &Analyzer,
+        uri: &str,
+        source: &[u8; 32],
+        lease: &mut Lease,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(store) = self.store.as_mut() else {
+            return Ok(None);
+        };
+        let header = std::mem::size_of::<Facts>();
+        let mut max = analyzer.bytes.saturating_sub(header);
+        let elastic = matches!(analyzer.extract, Extraction::Elastic(_));
+        if elastic {
+            match store.payload_len(&analyzer.id, uri, source) {
+                Ok(Some(len)) => {
+                    max = len;
+                    *lease = self.reserve(
+                        budget,
+                        header.checked_add(len).ok_or(Error::BudgetExceeded)?,
+                    )?;
+                }
+                Ok(None) => {}
+                Err(e) => store.record(e),
+            }
+        }
+        let data = self
+            .store
+            .as_mut()
+            .unwrap()
+            .load(&analyzer.id, uri, source, max);
+        if elastic && data.is_none() {
+            lease.reduce_to(header)?
+        }
+        Ok(data)
+    }
+}

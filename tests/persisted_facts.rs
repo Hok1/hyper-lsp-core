@@ -1276,3 +1276,241 @@ fn joint_read_rehashes_equal_length_changes_and_releases_source() {
     ));
     assert_eq!(sources.reads.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn elastic_dense_output_reopens_without_parsing_or_truncating() {
+    let dir = CacheDir::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("dense");
+    let c = Cancellation::default();
+    for pass in 0..2 {
+        let budget = Arc::new(Budget::new(16_000_000));
+        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000).unwrap();
+        let counter = calls.clone();
+        rt.install_elastic(p.clone(), move |_, _, _, out| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let _scratch = out.scratch(6_780_000)?;
+            out.reserve_output(3_000_000)?;
+            for i in 0..3000u32 {
+                let mut row = [0; 1000];
+                row[..4].copy_from_slice(&i.to_le_bytes());
+                out.append(&row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        rt.apply(&[save(X, "full")]).unwrap();
+        let s = rt.session("s").unwrap();
+        let rows = s.facts_batch(&[s.view(&p, X).unwrap()], &c).unwrap();
+        let data = rows[0].as_slice();
+        assert_eq!(data.len(), 3_000_000);
+        verify_dense_pages(&s.handle(), data);
+        let stats = rt.cache_stats().unwrap();
+        assert_eq!((stats.hits, stats.writes), (pass, 1 - pass));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        println!(
+            "elastic pass={pass} peak={} held={} disk={}",
+            budget.peak(),
+            budget.in_use(),
+            stats.database_bytes
+        );
+        assert!(budget.in_use() < 3_600_000);
+        drop(rows);
+        rt.release_saved(&s, s.revision(), &[X], &c).unwrap();
+        assert_eq!(budget.in_use(), stats.reserved_bytes);
+        let h = s.handle_with_files(Arc::new(Source("full")));
+        assert_eq!(
+            h.file_facts("s", &p, X, &c).unwrap().as_slice().len(),
+            3_000_000
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+}
+#[test]
+fn elastic_second_row_failure_does_not_publish_first() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(4_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000).unwrap();
+    let p = key("dense");
+    rt.install_elastic(p.clone(), |uri, _, _, out| {
+        let _scratch = out.scratch(512_000)?;
+        out.append(b"prefix")?;
+        if uri == Y {
+            let _ignored = out.reserve_output(4_000_000);
+        }
+        Ok(())
+    })
+    .unwrap();
+    rt.apply(&[save(X, "a"), save(Y, "b")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let both = [s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()];
+    assert!(matches!(
+        s.facts_batch(&both, &c),
+        Err(Error::BudgetExceeded)
+    ));
+    assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    assert_eq!(budget.in_use(), rt.cache_stats().unwrap().reserved_bytes);
+    s.facts_batch(&both[..1], &c).unwrap();
+    assert_eq!(rt.cache_stats().unwrap().writes, 1);
+}
+
+#[test]
+fn elastic_cancel_and_revoke_release_every_lease() {
+    for revoke in [false, true] {
+        let dir = CacheDir::new();
+        let budget = Arc::new(Budget::new(8_000_000));
+        let rt = Arc::new(
+            Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000).unwrap(),
+        );
+        let weak = Arc::downgrade(&rt);
+        let p = key("dense");
+        rt.install_elastic(p.clone(), move |_, _, c, out| {
+            let _scratch = out.scratch(1_000_000)?;
+            out.reserve_output(3_000_000)?;
+            out.append(b"start")?;
+            if revoke {
+                weak.upgrade().unwrap().try_revoke()?
+            } else {
+                c.cancel()
+            }
+            Ok(())
+        })
+        .unwrap();
+        rt.apply(&[save(X, "full")]).unwrap();
+        let s = rt.session("s").unwrap();
+        assert!(
+            s.facts_batch(&[s.view(&p, X).unwrap()], &Cancellation::default())
+                .is_err()
+        );
+        drop(s);
+        drop(rt);
+        assert_eq!(budget.in_use(), 0);
+        let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM shared_facts_v1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn elastic_oversize_disk_row_rolls_back_and_tight_restart_cannot_materialize() {
+    let dir = CacheDir::new();
+    let p = key("dense");
+    let c = Cancellation::default();
+    for (disk, memory) in [
+        (4_000_000, 8_000_000),
+        (100_000_000, 8_000_000),
+        (100_000_000, 2_000_000),
+    ] {
+        let rt =
+            Runtime::open_cached(SCOPE, ROOT, Arc::new(Budget::new(memory)), &dir.0, disk).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        rt.install_elastic(p.clone(), move |uri, _, _, out| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            if uri == Y {
+                out.reserve_output(3_000_000)?;
+                for _ in 0..3000 {
+                    out.append(&[5; 1000])?
+                }
+            } else {
+                out.append(b"small")?
+            }
+            Ok(())
+        })
+        .unwrap();
+        rt.apply(&[save(X, "small"), save(Y, "big")]).unwrap();
+        let s = rt.session("a").unwrap();
+        let result = s.facts_batch(&[s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()], &c);
+        let stats = rt.cache_stats().unwrap();
+        if disk == 4_000_000 {
+            assert!(matches!(result, Err(Error::BudgetExceeded)));
+            assert_eq!(stats.writes, 0);
+        } else if memory == 2_000_000 {
+            assert!(matches!(result, Err(Error::BudgetExceeded)));
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.hits, 1);
+        } else {
+            assert_eq!(result.unwrap()[1].as_slice().len(), 3_000_000);
+            assert_eq!(stats.writes, 2);
+        }
+    }
+}
+
+fn verify_dense_pages(h: &Handle, data: &[u8]) {
+    use hyper_lsp_core::hosted::*;
+    struct Dense<'a>(&'a [u8]);
+    impl HostedProvider for Dense<'_> {
+        fn structure(
+            &self,
+            _: &Handle,
+            q: &HostedQuery,
+            _: &Cancellation,
+        ) -> HostedResult<Declaration> {
+            let start: usize = q.cursor().unwrap_or("0").parse().unwrap();
+            let end = (start + q.scope().limit).min(self.0.len() / 1000);
+            let range = Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 4,
+                },
+            };
+            let items = self.0[start * 1000..end * 1000]
+                .as_chunks::<1000>()
+                .0
+                .iter()
+                .map(|row| {
+                    let id = u32::from_le_bytes(row[..4].try_into().unwrap());
+                    Declaration {
+                        symbol_id: id.to_string(),
+                        parent_id: None,
+                        name: "full".into(),
+                        kind: "fixture".into(),
+                        range,
+                        selection: range,
+                        signature: None,
+                        parameter_types: None,
+                        return_type: None,
+                    }
+                })
+                .collect();
+            Ok(Batch {
+                items,
+                next_cursor: (end < self.0.len() / 1000).then(|| end.to_string()),
+                partial_reason: None,
+            })
+        }
+    }
+    let provider = Dense(data);
+    let host = Hosted::new(h, "s", &|| 0, Some(&provider));
+    let mut q = host.query(
+        "0",
+        Document {
+            uri: X.into(),
+            version: 1,
+        },
+        None,
+        20,
+    );
+    for i in 0..150 {
+        let page = host.structure(&q, &Cancellation::default());
+        assert!(page.complete);
+        assert_eq!(page.items.len(), 20);
+        for (n, d) in page.items.iter().enumerate() {
+            assert_eq!(d.symbol_id, (20 * i + n).to_string())
+        }
+        if i == 149 {
+            assert!(!page.has_more())
+        } else {
+            q = page.next_query((i + 1).to_string()).unwrap();
+        }
+    }
+}

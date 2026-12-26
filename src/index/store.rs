@@ -291,6 +291,28 @@ impl Store {
         ];
         digest(parts.as_flattened())
     }
+    // Size the lease before materializing the BLOB. The subsequent load still
+    // checks the bound, current identity, source and payload checksum.
+    pub(crate) fn payload_len(
+        &self,
+        id: &Analysis,
+        uri: &str,
+        source: &[u8; 32],
+    ) -> Result<Option<usize>> {
+        Ok(self
+            .index
+            .0
+            .prepare_cached(
+                "SELECT length(payload) FROM shared_facts_v1
+            WHERE uri=?1 AND provider=?2 AND version=?3 AND config=?4 AND source=?5
+            AND length(checksum)=32",
+            )?
+            .query_row(
+                params![uri, id.provider, id.version, id.config, source.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
     fn lookup(
         &self,
         id: &Analysis,

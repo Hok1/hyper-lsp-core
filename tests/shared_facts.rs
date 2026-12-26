@@ -970,3 +970,23 @@ fn delayed_batch_release_cannot_evict_a_busy_or_newer_source() {
     });
     assert_eq!(reader.read("reader", FILE).unwrap().text.as_ref(), "new");
 }
+
+#[test]
+fn elastic_stream_uses_exact_growth_when_spare_capacity_would_exhaust_budget() {
+    let budget = Arc::new(Budget::new(2300));
+    let rt = runtime(budget.clone());
+    let p = key("stream");
+    rt.install_elastic(p.clone(), |_, _, _, out| {
+        use std::io::Write;
+        out.write_all(&[1; 1000]).map_err(|_| Error::Invalid)?;
+        out.write_all(&[2; 100]).map_err(|_| Error::Invalid)
+    })
+    .unwrap();
+    let s = rt.session("a").unwrap();
+    let value = read(&s, &s.view(&p, FILE).unwrap()).unwrap();
+    assert_eq!(value.len(), 1100);
+    assert_eq!(value[1099], 2);
+    assert!(budget.peak() <= 2300);
+    drop(s);
+    assert_eq!(budget.in_use(), 0);
+}

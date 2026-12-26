@@ -829,6 +829,13 @@ pub trait WorkspaceFiles: Send + Sync {
         true
     }
 }
+/// One verified source and its analysis. Keep the pair alive while using
+/// transient text. Consumers retaining a clone must budget it separately.
+pub struct AnalyzedSnapshot {
+    pub snapshot: crate::Snapshot,
+    pub facts: Arc<Facts>,
+    _source: Option<Lease>,
+}
 struct BoundFiles {
     session: Arc<Session>,
     revision: u64,
@@ -863,7 +870,7 @@ impl BoundFiles {
 
     // Never hold the runtime lock across a host callback or provider extraction.
     // A transient read neither admits source text nor retains a slot per URI.
-    fn transient(&self, id: &Analysis, uri: &str, c: &Cancellation) -> Result<Arc<Facts>> {
+    fn transient(&self, id: &Analysis, uri: &str, c: &Cancellation) -> Result<AnalyzedSnapshot> {
         let rt = &self.session.rt;
         let (analyzer, mut lease) = {
             let mut state = rt.state.lock().unwrap();
@@ -879,7 +886,7 @@ impl BoundFiles {
         };
         let text = self.files.read(uri)?;
         self.check(&self.session.id)?;
-        let _source_lease = self.reserve(text.len())?;
+        let source_lease = self.reserve(text.len())?;
         let mut fingerprint = DefaultHasher::new();
         text.hash(&mut fingerprint);
         #[cfg(all(windows, feature = "sqlite"))]
@@ -932,11 +939,19 @@ impl BoundFiles {
                 store.record(e);
             }
         }
-        Ok(Arc::new(Facts {
-            fingerprint: fingerprint.finish(),
-            data,
-            _lease: lease,
-        }))
+        Ok(AnalyzedSnapshot {
+            snapshot: crate::Snapshot {
+                text,
+                version: 1,
+                revision: self.revision,
+            },
+            _source: Some(source_lease),
+            facts: Arc::new(Facts {
+                fingerprint: fingerprint.finish(),
+                data,
+                _lease: lease,
+            }),
+        })
     }
     fn check(&self, id: &str) -> Result<()> {
         if self.session.id != id || self.revision == u64::MAX {
@@ -956,12 +971,25 @@ impl HostServices for BoundFiles {
         uri: &str,
         c: &Cancellation,
     ) -> Result<Arc<Facts>> {
+        Ok(self.read_with_facts(session, id, uri, c)?.facts)
+    }
+    fn read_with_facts(
+        &self,
+        session: &str,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<AnalyzedSnapshot> {
         self.check(session)?;
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
         let facts = match self.session.view(id, uri) {
-            Ok(view) => self.session.facts(&view, c)?,
+            Ok(view) => AnalyzedSnapshot {
+                snapshot: self.session.read(session, uri)?,
+                facts: self.session.facts(&view, c)?,
+                _source: None,
+            },
             Err(Error::Missing) => self.transient(id, uri, c)?,
             Err(e) => return Err(e),
         };

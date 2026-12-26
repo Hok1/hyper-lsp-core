@@ -167,6 +167,16 @@ pub trait HostServices: Send + Sync {
     fn progress(&self, _done: u64, _total: u64) {}
     fn log(&self, _message: &str) {}
     fn list(&self) -> Vec<String>;
+    /// Optional joint read. Never synthesize this from two independent reads.
+    fn read_with_facts(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _uri: &str,
+        _cancel: &Cancellation,
+    ) -> Result<crate::shared::AnalyzedSnapshot> {
+        Err(Error::Unavailable)
+    }
     /// Obtain leased, file-local facts through a trusted manifest binding.
     /// Success gives a query result, not a durability receipt.
     fn file_facts(

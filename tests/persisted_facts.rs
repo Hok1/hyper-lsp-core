@@ -1136,3 +1136,143 @@ fn nonresident_reuses_released_batches_without_admission() {
     assert!(s.list().is_empty());
     assert!(matches!(s.view(&p, X), Err(Error::Missing)));
 }
+
+#[derive(Default)]
+struct Counted {
+    reads: AtomicUsize,
+    deny: std::sync::atomic::AtomicBool,
+}
+impl WorkspaceFiles for Counted {
+    fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        for i in 0..183 {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            f(&format!("{ROOT}{i:03}.rs"))?
+        }
+        Ok(())
+    }
+    fn read(&self, uri: &str) -> Result<Arc<str>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.deny.load(Ordering::Relaxed) {
+            return Err(Error::Denied);
+        }
+        Ok(format!("item{} body", uri.rsplit('/').next().unwrap()).into())
+    }
+}
+#[test]
+fn counted_authorized_reads_after_restart() {
+    let dir = CacheDir::new();
+    let c = Cancellation::default();
+    let p = key("rust");
+    let sources = Arc::new(Counted::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    for pass in 0..3 {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        let s = rt.session("s").unwrap();
+        let h = s.handle_with_files(sources.clone());
+        let start = std::time::Instant::now();
+        h.visit_files("s", h.revision(), &c, &mut |uri| {
+            if pass == 2 {
+                let pair = h.read_with_facts("s", &p, uri, &c)?;
+                assert_eq!(pair.snapshot.revision, h.revision());
+                assert_eq!(pair.snapshot.version, 1);
+                assert!(
+                    pair.facts.as_slice().ends_with(
+                        pair.snapshot
+                            .text
+                            .split_whitespace()
+                            .next()
+                            .unwrap()
+                            .as_bytes()
+                    )
+                );
+                return Ok(());
+            }
+            let text = h.read("s", uri)?.text;
+            let facts = h.file_facts("s", &p, uri, &c)?;
+            assert!(
+                facts
+                    .as_slice()
+                    .ends_with(text.split_whitespace().next().unwrap().as_bytes())
+            );
+            Ok(())
+        })
+        .unwrap();
+        let reads = sources.reads.swap(0, Ordering::Relaxed);
+        let hits = rt.cache_stats().unwrap().hits;
+        println!(
+            "pass={pass} reads={reads} hits={hits} elapsed={:?}",
+            start.elapsed()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 183);
+        assert_eq!(hits, if pass == 0 { 0 } else { 183 });
+        assert_eq!(reads, if pass == 2 { 183 } else { 366 });
+        if pass == 2 {
+            sources.deny.store(true, Ordering::Relaxed);
+            let uri = "file:///fixture/000.rs";
+            assert!(matches!(
+                h.read_with_facts("s", &p, uri, &c),
+                Err(Error::Denied)
+            ));
+            assert_eq!(rt.cache_stats().unwrap().hits, 183);
+            rt.apply(&[Change::Edit {
+                session: "s".into(),
+                document: Document {
+                    uri: uri.into(),
+                    version: 7,
+                },
+                text: "draft body".into(),
+            }])
+            .unwrap();
+            assert!(matches!(
+                h.read_with_facts("s", &p, uri, &c),
+                Err(Error::Stale)
+            ));
+            let current = s.handle_with_files(sources.clone());
+            let pair = current.read_with_facts("s", &p, uri, &c).unwrap();
+            assert_eq!(pair.snapshot.version, 7);
+            assert_eq!(&*pair.snapshot.text, "draft body");
+            assert!(pair.facts.as_slice().ends_with(b"draft"));
+            assert_eq!(rt.cache_stats().unwrap().writes, 0);
+            assert_eq!(sources.reads.load(Ordering::Relaxed), 1);
+            rt.revoke();
+            assert!(current.read_with_facts("s", &p, uri, &c).is_err());
+        }
+    }
+}
+
+#[test]
+fn joint_read_rehashes_equal_length_changes_and_releases_source() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+    let p = key("p");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, p.clone(), &calls);
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let base = budget.in_use();
+    for text in ["alpha", "bravo"] {
+        let h = s.handle_with_files(Arc::new(Source(text)));
+        let pair = h.read_with_facts("s", &p, X, &c).unwrap();
+        assert_eq!(&*pair.snapshot.text, text);
+        assert!(pair.facts.as_slice().ends_with(text.as_bytes()));
+        let pinned = budget.in_use();
+        let facts = pair.facts.clone();
+        drop(pair);
+        assert_eq!(budget.in_use() + text.len(), pinned);
+        drop(facts);
+        assert_eq!(budget.in_use(), base);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let sources = Arc::new(Counted::default());
+    let h = s.handle_with_files(sources.clone());
+    c.cancel();
+    assert!(matches!(
+        h.read_with_facts("s", &p, X, &c),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(sources.reads.load(Ordering::Relaxed), 0);
+}

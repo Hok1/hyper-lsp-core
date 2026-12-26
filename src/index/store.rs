@@ -344,23 +344,43 @@ impl Store {
         None
     }
 
-    pub(crate) fn save(
+    pub(crate) fn save_rows<'a>(
         &mut self,
-        id: &Analysis,
-        uri: &str,
-        source: &[u8; 32],
-        data: &[u8],
+        rows: impl IntoIterator<Item = (&'a Analysis, &'a str, &'a [u8; 32], &'a [u8])>,
         cancel: &Cancellation,
     ) -> Result<()> {
-        let checksum = self.checksum(id, uri, source, data)?;
+        let mut checked = Vec::new();
+        for (id, uri, source, data) in rows {
+            if cancel.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            checked.push((id, uri, source, data, self.checksum(id, uri, source, data)?));
+        }
+        let count = checked.len();
         let tx = self.index.0.transaction()?;
-        tx.execute("INSERT OR REPLACE INTO shared_facts_v1(uri,provider,version,config,source,payload,checksum)
-            VALUES(?1,?2,?3,?4,?5,?6,?7)",params![uri,id.provider,id.version,id.config,source.as_slice(),data,checksum.as_slice()])?;
+        {
+            let mut insert=tx.prepare_cached("INSERT OR REPLACE INTO shared_facts_v1(uri,provider,version,config,source,payload,checksum)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
+            for (id, uri, source, data, checksum) in checked {
+                if cancel.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                insert.execute(params![
+                    uri,
+                    id.provider,
+                    id.version,
+                    id.config,
+                    source.as_slice(),
+                    data,
+                    checksum.as_slice()
+                ])?;
+            }
+        }
         if cancel.cancelled() {
             return Err(Error::Cancelled);
         }
         tx.commit()?;
-        self.stats.writes += 1;
+        self.stats.writes += count as u64;
         Ok(())
     }
 }

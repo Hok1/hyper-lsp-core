@@ -698,7 +698,7 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
             ));
         }
     }
-    for (phase, expected) in [("cold", 10274), ("warm", 0), ("edit", 1)] {
+    for (phase, expected) in [("cold", 10274usize), ("warm", 0), ("edit", 1)] {
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
         let path = dir.0.clone();
@@ -744,6 +744,9 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
         }
         let s = rt.session("reader").unwrap();
         let c = Cancellation::default();
+        let mut timings = Vec::new();
+        let mut commits = 0;
+        let mut query = Duration::ZERO;
         for (batch, chunk) in files.chunks(256).enumerate() {
             let marker = |i| {
                 if phase == "edit" && batch * 256 + i == 4001usize {
@@ -761,10 +764,23 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
             )
             .unwrap();
             let rev = s.revision();
-            for (i, (uri, id, size)) in chunk.iter().enumerate() {
-                let f = s.facts(&s.view(id, uri).unwrap(), &c).unwrap();
-                assert_eq!(f.as_slice().len(), *size);
-                assert_eq!(f.as_slice()[0], marker(i) as u8);
+            for (part, rows) in chunk.chunks(32).enumerate() {
+                let views = rows
+                    .iter()
+                    .map(|(uri, id, _)| s.view(id, uri).unwrap())
+                    .collect::<Vec<_>>();
+                let before = rt.cache_stats().unwrap().writes;
+                let t = Instant::now();
+                let facts = s.facts_batch(&views, &c).unwrap();
+                timings.push(t.elapsed());
+                commits += usize::from(rt.cache_stats().unwrap().writes > before);
+                for (i, (f, (_, _, size))) in facts.iter().zip(rows).enumerate() {
+                    assert_eq!(f.as_slice().len(), *size);
+                    assert_eq!(f.as_slice()[0], marker(part * 32 + i) as u8);
+                }
+                let t = Instant::now();
+                assert!(Arc::ptr_eq(&facts[0], &s.facts(&views[0], &c).unwrap()));
+                query = query.max(t.elapsed());
             }
             rt.release_saved(
                 &s,
@@ -780,6 +796,15 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
         let elapsed = start.elapsed();
         done.store(true, Ordering::Relaxed);
         let peak = sampler.join().unwrap();
+        timings.sort();
+        println!(
+            "mixed {phase} batches={} writing_batches={commits} resolve_total={:?} p95={:?} max={:?} hot_query_max={query:?}",
+            timings.len(),
+            timings.iter().sum::<Duration>(),
+            timings[timings.len() * 95 / 100],
+            timings.last().unwrap()
+        );
+        assert_eq!(commits, expected.div_ceil(32));
         let count = calls.load(Ordering::Relaxed);
         println!(
             "mixed {phase} elapsed={elapsed:?} calls={count} sampled_db_journal_dir={peak:?} {stats:?}"
@@ -839,10 +864,11 @@ fn batch_revalidates_earlier_rows_and_rejects_private_inputs() {
     let s = rt.session("a").unwrap();
     let c = Cancellation::default();
     let p = key("p");
-    let writer = rt.clone();
+    let writer = Arc::new(rt.clone());
+    let weak = Arc::downgrade(&writer);
     rt.install(p.clone(), 4096, move |uri, _, _| {
         if uri == Y {
-            writer.apply(&[save(X, "new")])?;
+            weak.upgrade().unwrap().apply(&[save(X, "new")])?;
         }
         Ok(vec![1])
     })

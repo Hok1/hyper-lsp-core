@@ -518,6 +518,91 @@ impl Session {
     /// Read or extract one opaque file payload. The owner runs synchronously
     /// without the workspace lock. Concurrent callers wait on the same slot.
     pub fn facts(&self, view: &View, cancel: &Cancellation) -> Result<Arc<Facts>> {
+        self.resolve(view, cancel, None)
+    }
+
+    /// Resolve 1..=32 saved views in order. New extractions share one FULL
+    /// transaction. Busy slots return Conflict instead of waiting in a cycle.
+    /// Existing memory hits keep their original durability (check cache_stats).
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn facts_batch(&self, views: &[View], cancel: &Cancellation) -> Result<Vec<Arc<Facts>>> {
+        if views.is_empty() || views.len() > 32 {
+            return Err(Error::Invalid);
+        }
+        {
+            let state = self.rt.state.lock().unwrap();
+            for view in views {
+                self.check(view, &state)?;
+                if view.key.2.is_some() {
+                    return Err(Error::Denied);
+                }
+            }
+            if state.store.is_none() {
+                return Err(Error::Unavailable);
+            }
+        }
+        let mut results = Vec::with_capacity(views.len());
+        let mut staged = Vec::with_capacity(views.len());
+        let prepared: Result<()> = views.iter().enumerate().try_for_each(|(i, view)| {
+            let mut source = None;
+            results.push(self.resolve(view, cancel, Some(&mut source))?);
+            if let Some(hash) = source {
+                staged.push((i, hash));
+            }
+            Ok(())
+        });
+        let mut state = self.rt.state.lock().unwrap();
+        // Clear only our own claims, still under the publication lock. Even
+        // failed preparation must wake waiters without touching newer slots.
+        for &(i, _) in &staged {
+            let view = &views[i];
+            if let Some(cell) = state.slots.get_mut(&view.key)
+                && Weak::ptr_eq(&Arc::downgrade(&cell.identity), &view.slot)
+            {
+                cell.owner = None;
+            }
+        }
+        self.rt.ready.notify_all();
+        prepared?;
+        for view in views {
+            self.check(view, &state)?;
+        }
+        if cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if !staged.is_empty() {
+            let State {
+                analyzers, store, ..
+            } = &mut *state;
+            let store = store.as_mut().ok_or(Error::Unavailable)?;
+            let rows = staged.iter().map(|(i, hash)| {
+                let key = &views[*i].key;
+                (
+                    &analyzers[&key.0].id,
+                    key.1.as_str(),
+                    hash,
+                    results[*i].as_slice(),
+                )
+            });
+            if let Err(e) = store.save_rows(rows, cancel) {
+                if e != Error::Cancelled {
+                    store.record(e.clone());
+                }
+                return Err(e);
+            }
+            for (i, _) in staged {
+                state.slots.get_mut(&views[i].key).unwrap().facts = Some(results[i].clone());
+            }
+        }
+        Ok(results)
+    }
+
+    fn resolve(
+        &self,
+        view: &View,
+        cancel: &Cancellation,
+        stage: Option<&mut Option<[u8; 32]>>,
+    ) -> Result<Arc<Facts>> {
         let mut state = self.rt.state.lock().unwrap();
         let owner = std::thread::current().id();
         loop {
@@ -534,7 +619,7 @@ impl Session {
             }
             match slot.owner {
                 None => break,
-                Some(thread) if thread == owner => return Err(Error::Conflict),
+                Some(thread) if stage.is_some() || thread == owner => return Err(Error::Conflict),
                 _ => {
                     // Cancellation tokens do not signal the condition variable.
                     state = self
@@ -602,21 +687,27 @@ impl Session {
                 .checked_add(std::mem::size_of::<Facts>())
                 .ok_or(Error::BudgetExceeded)?,
         )?;
+        let facts = Arc::new(Facts {
+            fingerprint: digest.finish(),
+            data,
+            _lease: lease,
+        });
         #[cfg(all(windows, feature = "sqlite"))]
         if let Some(source) = pending {
+            if let Some(out) = stage {
+                *out = Some(source);
+                state.slots.get_mut(&view.key).unwrap().owner = Some(owner);
+                return Ok(facts);
+            }
             let store = state.store.as_mut().ok_or(Error::Unavailable)?;
-            if let Err(e) = store.save(&analyzer.id, &view.key.1, &source, &data, cancel) {
+            let row = (&analyzer.id, view.key.1.as_str(), &source, facts.as_slice());
+            if let Err(e) = store.save_rows([row], cancel) {
                 if e == Error::Cancelled {
                     return Err(e);
                 }
                 store.record(e);
             }
         }
-        let facts = Arc::new(Facts {
-            fingerprint: digest.finish(),
-            data,
-            _lease: lease,
-        });
         state.slots.get_mut(&view.key).unwrap().facts = Some(facts.clone());
         Ok(facts)
     }

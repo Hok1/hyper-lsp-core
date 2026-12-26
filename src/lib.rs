@@ -417,3 +417,4 @@ pub mod parser;
 pub mod protocol;
 pub mod scheduler;
 pub mod shared;
+pub mod editor;

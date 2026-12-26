@@ -1464,7 +1464,9 @@ fn verify_dense_pages(h: &Handle, data: &[u8]) {
                 },
             };
             let items = self.0[start * 1000..end * 1000]
-                .chunks_exact(1000)
+                .as_chunks::<1000>()
+                .0
+                .iter()
                 .map(|row| {
                     let id = u32::from_le_bytes(row[..4].try_into().unwrap());
                     Declaration {

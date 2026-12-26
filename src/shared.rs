@@ -795,3 +795,131 @@ impl HostServices for Session {
         }
     }
 }
+
+/// Trusted host snapshot for ONE authorized scope. Enumerate canonical URIs in
+/// strict lexical order. Reject unknown paths and changed sources on read.
+/// Invalidate the binding on permission, manifest or source changes.
+pub trait WorkspaceFiles: Send + Sync {
+    fn visit(&self, cancel: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>)
+    -> Result<()>;
+    fn read(&self, uri: &str) -> Result<Arc<str>>;
+    fn current(&self) -> bool {
+        true
+    }
+}
+struct BoundFiles {
+    session: Arc<Session>,
+    revision: u64,
+    files: Arc<dyn WorkspaceFiles>,
+}
+impl Session {
+    /// Bind after synchronizing the authorized inventory and session changes.
+    pub fn handle_with_files(self: &Arc<Self>, files: Arc<dyn WorkspaceFiles>) -> crate::Handle {
+        crate::Handle {
+            workspace: self.rt.scope.clone(),
+            host: Arc::new(BoundFiles {
+                session: self.clone(),
+                revision: self.revision(),
+                files,
+            }),
+        }
+    }
+}
+impl BoundFiles {
+    fn check(&self, id: &str) -> Result<()> {
+        if self.session.id != id || self.revision == u64::MAX {
+            return Err(Error::Denied);
+        }
+        if self.session.revision() != self.revision || !self.files.current() {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}
+impl HostServices for BoundFiles {
+    fn reserve(&self, n: usize) -> Result<Lease> {
+        self.session.reserve(n)
+    }
+    fn revision(&self) -> u64 {
+        if self.check(&self.session.id).is_ok() {
+            self.revision
+        } else {
+            u64::MAX
+        }
+    }
+    fn list(&self) -> Vec<String> {
+        if self.check(&self.session.id).is_ok() {
+            self.session.list()
+        } else {
+            vec![]
+        }
+    }
+    fn subscribe(&self) -> Result<std::sync::mpsc::Receiver<crate::Applied>> {
+        self.session.subscribe()
+    }
+    fn apply(&self, _: &[Change]) -> Result<crate::Applied> {
+        Err(Error::Denied)
+    }
+    fn release(&self, id: Option<&str>) {
+        self.session.release(id)
+    }
+    fn read(&self, id: &str, uri: &str) -> Result<crate::Snapshot> {
+        self.check(id)?;
+        let snap = match self.session.read(id, uri) {
+            Err(Error::Missing) => crate::Snapshot {
+                text: self.files.read(uri)?,
+                version: 1,
+                revision: self.revision,
+            },
+            other => other?,
+        };
+        self.check(id)?;
+        Ok(snap)
+    }
+    fn visit_files(
+        &self,
+        id: &str,
+        revision: u64,
+        c: &Cancellation,
+        f: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let check = || {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if revision != self.revision {
+                return Err(Error::Stale);
+            }
+            self.check(id)
+        };
+        check()?;
+        let mut resident = self.session.list();
+        resident.sort_unstable();
+        let mut resident = resident.iter().peekable();
+        let mut previous = String::new();
+        let mut emit = |uri: &str| {
+            check()?;
+            self.session.rt.host.check(uri)?;
+            f(uri)?;
+            check()
+        };
+        self.files.visit(c, &mut |uri| {
+            if uri <= previous.as_str() {
+                return Err(Error::Invalid);
+            }
+            previous.clear();
+            previous.push_str(uri);
+            while resident.peek().is_some_and(|s| s.as_str() < uri) {
+                emit(resident.next().unwrap())?;
+            }
+            if resident.peek().is_some_and(|s| s.as_str() == uri) {
+                resident.next();
+            }
+            emit(uri)
+        })?;
+        for uri in resident {
+            emit(uri)?;
+        }
+        check()
+    }
+}

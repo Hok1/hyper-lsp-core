@@ -969,3 +969,36 @@ fn failed_single_write_is_not_a_durable_batch_hit() {
     }
     assert_eq!(rt.cache_stats().unwrap().writes, 1);
 }
+
+#[test]
+fn q106_saved_batch_boundaries_including_hot_duplicates() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let p = key("java");
+    install(&rt, p.clone(), &Arc::new(AtomicUsize::new(0)));
+    let s = rt.session("a").unwrap();
+    let c = Cancellation::default();
+    let names: Vec<_> = (0..33).map(|i| format!("{ROOT}{i}")).collect();
+    rt.apply(&names.iter().map(|u| save(u, "name")).collect::<Vec<_>>())
+        .unwrap();
+    let views: Vec<_> = names.iter().map(|u| s.view(&p, u).unwrap()).collect();
+    for n in [0, 33] {
+        assert!(matches!(
+            s.facts_batch(&views[..n], &c),
+            Err(Error::Invalid)
+        ))
+    }
+    for n in [1, 32] {
+        assert_eq!(s.facts_batch(&views[..n], &c).unwrap().len(), n);
+    }
+    let twice = [
+        s.view(&p, &names[0]).unwrap(),
+        s.view(&p, &names[0]).unwrap(),
+    ];
+    assert!(matches!(s.facts_batch(&twice, &c), Err(Error::Invalid)));
+    assert_eq!(rt.cache_stats().unwrap().writes, 32);
+    let old = s.view(&p, &names[0]).unwrap();
+    rt.apply(&[save(&names[32], "changed")]).unwrap();
+    let new = s.view(&p, &names[1]).unwrap();
+    assert!(matches!(s.facts_batch(&[old, new], &c), Err(Error::Stale)));
+}

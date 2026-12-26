@@ -171,6 +171,8 @@ pub struct Session {
 /// Opaque ticket bound to a session, source generation and extractor.
 /// It retains neither text nor provider state.
 pub struct View {
+    #[cfg(all(windows, feature = "sqlite"))]
+    batch_revision: u64,
     key: Key,
     slot: Weak<()>,
     token: Arc<()>,
@@ -493,10 +495,12 @@ impl Session {
                 .has_overlay(&self.id, uri)
                 .then(|| self.id.clone()),
         );
-        let slot = &state.slots.entry(key.clone()).or_default().identity;
+        let slot = Arc::downgrade(&state.slots.entry(key.clone()).or_default().identity);
         Ok(View {
+            #[cfg(all(windows, feature = "sqlite"))]
+            batch_revision: state.sessions[&self.id].revision,
             key,
-            slot: Arc::downgrade(slot),
+            slot,
             token: self.token.clone(),
             overlay_epoch,
         })
@@ -534,10 +538,16 @@ impl Session {
         }
         {
             let state = self.rt.state.lock().unwrap();
-            for view in views {
+            for (i, view) in views.iter().enumerate() {
                 self.check(view, &state)?;
+                if view.batch_revision != state.sessions[&self.id].revision {
+                    return Err(Error::Stale);
+                }
                 if view.key.2.is_some() {
                     return Err(Error::Denied);
+                }
+                if views[..i].iter().any(|prior| prior.key.1 == view.key.1) {
+                    return Err(Error::Invalid);
                 }
             }
             if state.store.is_none() {
@@ -569,6 +579,9 @@ impl Session {
         prepared?;
         for view in views {
             self.check(view, &state)?;
+            if view.batch_revision != state.sessions[&self.id].revision {
+                return Err(Error::Stale);
+            }
         }
         if state.store.is_none() {
             return Err(Error::Unavailable);

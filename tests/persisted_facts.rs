@@ -1002,3 +1002,137 @@ fn q106_saved_batch_boundaries_including_hot_duplicates() {
     let new = s.view(&p, &names[1]).unwrap();
     assert!(matches!(s.facts_batch(&[old, new], &c), Err(Error::Stale)));
 }
+
+struct Source(&'static str);
+impl WorkspaceFiles for Source {
+    fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        f(X)
+    }
+    fn read(&self, uri: &str) -> Result<Arc<str>> {
+        if uri == X {
+            Ok(self.0.into())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+#[test]
+fn authorized_nonresident_facts_reuse_and_reconfirm() {
+    let dir = CacheDir::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("p");
+    let c = Cancellation::default();
+    for (text, count) in [("alpha", 1), ("alpha", 1), ("beta", 2)] {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        let a = rt.session("a").unwrap();
+        let b = rt.session("b").unwrap();
+        let files = Arc::new(Source(text));
+        let h = a.handle_with_files(files.clone());
+        let rev = h.revision();
+        assert!(matches!(h.file_facts("a", &p, Y, &c), Err(Error::Denied)));
+        assert!(h.file_facts("b", &p, X, &c).is_err());
+        assert!(h.file_facts("a", &key("q"), X, &c).is_err());
+        let facts = h.file_facts("a", &p, X, &c).unwrap();
+        assert!(facts.as_slice().ends_with(text.as_bytes()));
+        assert_eq!(h.revision(), rev);
+        assert!(a.list().is_empty());
+        let other = b.handle_with_files(files.clone());
+        assert_eq!(
+            other.file_facts("b", &p, X, &c).unwrap().as_slice(),
+            facts.as_slice()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+        if text == "beta" {
+            rt.apply(&[Change::Edit {
+                session: "a".into(),
+                document: Document {
+                    uri: X.into(),
+                    version: 2,
+                },
+                text: "draft".into(),
+            }])
+            .unwrap();
+            assert!(matches!(h.file_facts("a", &p, X, &c), Err(Error::Stale)));
+            let draft = a.handle_with_files(files.clone());
+            assert!(
+                draft
+                    .file_facts("a", &p, X, &c)
+                    .unwrap()
+                    .as_slice()
+                    .ends_with(b"draft")
+            );
+            assert_eq!(
+                other.file_facts("b", &p, X, &c).unwrap().as_slice(),
+                facts.as_slice()
+            );
+            assert_eq!(rt.cache_stats().unwrap().writes, 1);
+            rt.invalidate(&p, &[X]).unwrap();
+            assert!(matches!(
+                other.file_facts("b", &p, X, &c),
+                Err(Error::Stale)
+            ));
+            b.handle_with_files(files.clone())
+                .file_facts("b", &p, X, &c)
+                .unwrap();
+            assert_eq!(rt.cache_stats().unwrap().writes, 2);
+            let before = b.handle_with_files(files);
+            rt.apply(&[Change::Deleted { uri: X.into() }]).unwrap();
+            assert!(before.file_facts("b", &p, X, &c).is_err());
+        }
+    }
+}
+
+#[test]
+fn nonresident_stale_cancel_revoke_never_write() {
+    for mode in ["delete", "cancel", "revoke"] {
+        let dir = CacheDir::new();
+        let rt = Arc::new(dir.open());
+        let weak = Arc::downgrade(&rt);
+        let p = key("p");
+        rt.install(p.clone(), 4096, move |_, _, c| {
+            let rt = weak.upgrade().unwrap();
+            match mode {
+                "delete" => rt.apply(&[Change::Deleted { uri: X.into() }])?,
+                "cancel" => c.cancel(),
+                _ => rt.try_revoke()?,
+            }
+            Ok(vec![1])
+        })
+        .unwrap();
+        let s = rt.session("a").unwrap();
+        let h = s.handle_with_files(Arc::new(Source("base")));
+        assert!(h.file_facts("a", &p, X, &Cancellation::default()).is_err());
+        drop(h);
+        drop(s);
+        drop(rt);
+        let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM shared_facts_v1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn nonresident_reuses_released_batches_without_admission() {
+    let dir = CacheDir::new();
+    let p = key("p");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let rt = dir.open();
+    install(&rt, p.clone(), &calls);
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    rt.apply(&[save(X, "alpha")]).unwrap();
+    s.facts_batch(&[s.view(&p, X).unwrap()], &c).unwrap();
+    rt.release_saved(&s, s.revision(), &[X], &c).unwrap();
+    let h = s.handle_with_files(Arc::new(Source("alpha")));
+    let facts = h.file_facts("s", &p, X, &c).unwrap();
+    assert_eq!(facts.as_slice(), b"p/debug/1:alpha");
+    assert_eq!(rt.cache_stats().unwrap().hits, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(s.list().is_empty());
+    assert!(matches!(s.view(&p, X), Err(Error::Missing)));
+}

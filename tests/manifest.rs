@@ -224,3 +224,35 @@ fn binding_is_explicit_even_before_first_callback_or_after_revocation() {
             .is_err()
     );
 }
+
+#[test]
+fn transient_facts_release_leases_even_without_sqlite() {
+    let budget = Arc::new(Budget::new(4096));
+    let rt = Runtime::new("tree", "file:///w/", budget.clone()).unwrap();
+    let id = Analysis {
+        provider: "demo".into(),
+        version: 1,
+        config: "a".into(),
+    };
+    rt.install(id.clone(), 512, |_, text, _| Ok(text.as_bytes().to_vec()))
+        .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let uri = "file:///w/00000";
+    assert!(matches!(
+        s.handle().file_facts("s", &id, uri, &c),
+        Err(Error::Unavailable)
+    ));
+    let h = s.handle_with_files(Arc::new(Files));
+    let facts = h.file_facts("s", &id, uri, &c).unwrap();
+    assert_eq!(facts.as_slice(), b"base");
+    assert!(budget.in_use() > 0);
+    drop(facts);
+    assert_eq!(budget.in_use(), 0);
+    assert!(matches!(
+        h.file_facts("s", &id, "file:///w/10273", &c),
+        Err(Error::BudgetExceeded)
+    ));
+    assert_eq!(budget.in_use(), 0);
+    assert!(s.list().is_empty());
+}

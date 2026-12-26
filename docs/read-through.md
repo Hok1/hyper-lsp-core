@@ -1,0 +1,26 @@
+# File facts through an authorized manifest
+
+On 85f05885 a released file could only be read as text. Session::view requires a resident base or overlay. Replaying Saved during a read would change the session revision and invalidate the traversal.
+
+For Java, Web and Rust install the same shared::Analysis and file-local extractor used during indexing. Attach session.handle_with_files after registration and synchronization. Keep the binding for the whole query. The provider decodes its own bytes.
+
+```rust
+let revision = h.revision();
+h.visit_files(session_id, revision, cancel, &mut |uri| {
+    if accepts_language(uri) {
+        let facts = h.file_facts(session_id, &analysis, uri, cancel)?;
+        consume(uri, facts.as_slice())?;
+    }
+    Ok(())
+})?;
+```
+
+Only use results after successful traversal and a final revision and cancellation check. Failed traversal cannot establish completeness. Never convert denial, cancellation, stale, missing, unavailable or budget failure to an empty success. Preserve the host requirement for a complete manifest. A legacy handle returns Unavailable. Use existing resident Session APIs only for known resident inputs. A temporary full-text analysis on the same authorized snapshot remains possible when the durable cache is unavailable.
+
+- Bound resident and draft reads use Session::facts. Draft slots are isolated by session and never persisted. For a released file, the host must recheck authorization, membership and actual contents on every WorkspaceFiles::read. Keep current() valid for the snapshot. Serialize scope changes, file events and revocation through Runtime. Rebind after changes. A host that silently reuses a stale inventory cannot establish complete results.
+- The same SQLite store validates workspace, worktree grant, provider, configuration, analyzer version, URI, source digest and checksum. A miss runs the registered extractor outside the workspace lock. Runtime::invalidate still requires the language to identify affected consumers. Delete, rename and authoritative rescan invalidate the binding even for released inputs. A stale, cancelled or revoked extraction cannot publish at the final check.
+- A returned Arc pins its result lease. Drop it after consumption. Nonresident calls reserve the analyzer allowance before invoking the host and account for text after read returns. The host is responsible for allocation during read. There is no permanent per-file resident slot. Without SQLite or on concurrent misses, extraction may repeat. Cache writes follow ordinary facts semantics, including valid live answers on persistence failure. Use cache_stats and facts_batch for durable rebuild accounting. Do not treat a live answer as proof of persistence.
+- Keep bulk indexing on facts_batch and release_saved. Use file_facts for query-time reuse. A cold scan through file_facts can incur one FULL transaction per miss.
+
+Run cargo test --offline --locked -j1 --test manifest and cargo test --offline --locked -j1 --all-features --test persisted_facts nonresident.
+

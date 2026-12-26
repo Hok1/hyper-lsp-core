@@ -408,6 +408,7 @@ impl Route {
 }
 #[cfg(feature = "cli")]
 pub mod cli;
+pub mod editor;
 pub mod hosted;
 #[cfg(feature = "sqlite")]
 pub mod index;

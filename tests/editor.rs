@@ -1,0 +1,114 @@
+use hyper_lsp_core::{editor::*, *};
+fn pos(character: u32) -> Position {
+    Position { line: 1, character }
+}
+#[test]
+fn legacy_and_utf16() {
+    let (_, h) = conformance::fixture_host();
+    let ed = Editor::new(&h, "S1", &|| 0, None);
+    let q = ed.query("a", None, Action::Diagnostics(Scope::Project), 1);
+    assert_eq!(
+        ed.run(q, &Cancellation::default()).status,
+        Status::Unsupported
+    );
+    let text = "// 文件\r\n  输出(\"😀\"); service.selectUsr();\r\n";
+    let edit = Edit {
+        range: Range {
+            start: pos(20),
+            end: pos(29),
+        },
+        expected: "selectUsr".into(),
+        insert: "selectUser".into(),
+    };
+    assert_eq!(
+        apply_edits(text, std::slice::from_ref(&edit)).unwrap(),
+        text.replace("selectUsr", "selectUser")
+    );
+    assert!(apply_edits(text, &[edit.clone(), edit]).is_err());
+    assert!(byte_offset(text, pos(7)).is_err());
+}
+
+struct Fake;
+impl EditorProvider for Fake {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            provider: "test".into(),
+            language: "java".into(),
+            major: 1,
+            config: "a".into(),
+            index_version: 1,
+            operations: vec![Kind::Diagnostics, Kind::Format],
+            max_page: 2,
+        }
+    }
+    fn query(&self, _: &Handle, q: &Query, _: &Cancellation) -> Outcome<Batch> {
+        if q.cursor.is_some() {
+            return Ok(Batch::default());
+        }
+        Ok(Batch {
+            items: vec![],
+            partial_reason: Some("missing dependency".into()),
+            next_cursor: Some("2".into()),
+        })
+    }
+}
+#[test]
+fn scoped_continuations_and_late_results() {
+    let rt = shared::Runtime::new(
+        "fixture",
+        "file:///fixture/",
+        std::sync::Arc::new(Budget::new(4096)),
+    )
+    .unwrap();
+    let session = rt.session("S1").unwrap();
+    let h = session.handle();
+    let ed = Editor::new(&h, "S1", &|| 0, Some(&Fake));
+    let c = Cancellation::default();
+    let first = || {
+        ed.run(
+            ed.query("r", None, Action::Diagnostics(Scope::Project), 1),
+            &c,
+        )
+    };
+    let last = ed.run(first().next.unwrap(), &c);
+    assert!(!last.complete && last.next.is_none());
+    assert_eq!(last.status, Status::Partial);
+    let other = Editor::new(&h, "S2", &|| 0, Some(&Fake));
+    assert_eq!(other.run(first().next.unwrap(), &c).status, Status::Stale);
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert_eq!(
+        ed.run(first().next.unwrap(), &cancelled).status,
+        Status::Cancelled
+    );
+    let next = first().next.unwrap();
+    let doc = Document {
+        uri: "file:///fixture/Api.java".into(),
+        version: 4,
+    };
+    rt.apply(&[Change::Edit {
+        session: "S1".into(),
+        document: doc.clone(),
+        text: "abc".into(),
+    }])
+    .unwrap();
+    assert_eq!(ed.run(next, &c).status, Status::Stale);
+    assert_eq!(ed.revalidate(&last, &c), Err(Status::Stale));
+    let query = |d| {
+        ed.query(
+            "f",
+            Some(d),
+            Action::Format {
+                selection: None,
+                newline: "\n".into(),
+                style: "default".into(),
+            },
+            1,
+        )
+    };
+    assert_eq!(ed.run(query(doc.clone()), &c).status, Status::Partial);
+    assert_eq!(
+        ed.run(query(Document { version: 3, ..doc }), &c).status,
+        Status::Stale
+    );
+}

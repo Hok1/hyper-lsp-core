@@ -373,7 +373,16 @@ impl Runtime {
             }
             Ok(())
         })?;
-        if applied.pending {
+        // A removed source may have been released from memory but still be
+        // in a manifest traversal. Fence even when the resident delta is empty.
+        if applied.pending
+            || changes.iter().any(|change| {
+                matches!(
+                    change,
+                    Change::Deleted { .. } | Change::Renamed { .. } | Change::Rescan { .. }
+                )
+            })
+        {
             state.advance_all();
         } else if changes
             .iter()
@@ -839,6 +848,96 @@ impl Session {
     }
 }
 impl BoundFiles {
+    fn validate(&self, state: &State, c: &Cancellation) -> Result<()> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if !self.session.active(state) {
+            return Err(Error::Denied);
+        }
+        if state.sessions[&self.session.id].revision != self.revision {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    // Never hold the runtime lock across a host callback or provider extraction.
+    // A transient read neither admits source text nor retains a slot per URI.
+    fn transient(&self, id: &Analysis, uri: &str, c: &Cancellation) -> Result<Arc<Facts>> {
+        let rt = &self.session.rt;
+        let (analyzer, mut lease) = {
+            let mut state = rt.state.lock().unwrap();
+            self.validate(&state, c)?;
+            let analyzer = state
+                .analyzers
+                .get(&id.provider)
+                .filter(|a| a.id == *id)
+                .ok_or(Error::Denied)?
+                .clone();
+            let lease = state.reserve(&rt.budget, analyzer.bytes)?;
+            (analyzer, lease)
+        };
+        let text = self.files.read(uri)?;
+        self.check(&self.session.id)?;
+        let _source_lease = self.reserve(text.len())?;
+        let mut fingerprint = DefaultHasher::new();
+        text.hash(&mut fingerprint);
+        #[cfg(all(windows, feature = "sqlite"))]
+        let source = source_digest(text.as_bytes())?;
+        let cached: Option<Vec<u8>> = {
+            #[cfg(all(windows, feature = "sqlite"))]
+            {
+                let mut state = rt.state.lock().unwrap();
+                self.validate(&state, c)?;
+                state.store.as_mut().and_then(|store| {
+                    store.load(
+                        id,
+                        uri,
+                        &source,
+                        analyzer.bytes.saturating_sub(std::mem::size_of::<Facts>()),
+                    )
+                })
+            }
+            #[cfg(not(all(windows, feature = "sqlite")))]
+            {
+                self.validate(&rt.state.lock().unwrap(), c)?;
+                None
+            }
+        };
+        #[cfg(all(windows, feature = "sqlite"))]
+        let missed = cached.is_none();
+        let data = match cached {
+            Some(data) => data,
+            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (analyzer.extract)(uri, &text, c)
+            }))
+            .map_err(|_| Error::Unavailable)??,
+        };
+        lease.reduce_to(
+            data.capacity()
+                .checked_add(std::mem::size_of::<Facts>())
+                .ok_or(Error::BudgetExceeded)?,
+        )?;
+        self.check(&self.session.id)?;
+        #[cfg(all(windows, feature = "sqlite"))]
+        if missed {
+            let mut state = rt.state.lock().unwrap();
+            self.validate(&state, c)?;
+            if let Some(store) = state.store.as_mut()
+                && let Err(e) = store.save_rows([(id, uri, &source, data.as_slice())], c)
+            {
+                if e == Error::Cancelled {
+                    return Err(e);
+                }
+                store.record(e);
+            }
+        }
+        Ok(Arc::new(Facts {
+            fingerprint: fingerprint.finish(),
+            data,
+            _lease: lease,
+        }))
+    }
     fn check(&self, id: &str) -> Result<()> {
         if self.session.id != id || self.revision == u64::MAX {
             return Err(Error::Denied);
@@ -850,6 +949,28 @@ impl BoundFiles {
     }
 }
 impl HostServices for BoundFiles {
+    fn file_facts(
+        &self,
+        session: &str,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<Arc<Facts>> {
+        self.check(session)?;
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let facts = match self.session.view(id, uri) {
+            Ok(view) => self.session.facts(&view, c)?,
+            Err(Error::Missing) => self.transient(id, uri, c)?,
+            Err(e) => return Err(e),
+        };
+        self.check(session)?;
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(facts)
+    }
     fn has_manifest(&self) -> bool {
         true
     }

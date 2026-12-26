@@ -167,6 +167,17 @@ pub trait HostServices: Send + Sync {
     fn progress(&self, _done: u64, _total: u64) {}
     fn log(&self, _message: &str) {}
     fn list(&self) -> Vec<String>;
+    /// Obtain leased, file-local facts through a trusted manifest binding.
+    /// Success gives a query result, not a durability receipt.
+    fn file_facts(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _uri: &str,
+        _cancel: &Cancellation,
+    ) -> Result<Arc<crate::shared::Facts>> {
+        Err(Error::Unavailable)
+    }
     /// Whether a complete manifest was explicitly bound, independent of its
     /// health. Forward this together with visit_files in host decorators.
     /// Never substitute list() for a failed bound traversal.

@@ -219,12 +219,12 @@ fn dispatch(
                     {
                         return Err((-32602, "scope or operation"));
                     }
-                    if h.revision() != r.revision {
+                    if !h.matches_revision(r.revision) {
                         return Err((-32801, "content modified"));
                     }
                     let mut facts =
                         routes.unwrap()(&r, &token).map_err(|_| (-32603, "route lookup failed"))?;
-                    if h.revision() != r.revision {
+                    if !h.matches_revision(r.revision) {
                         return Err((-32801, "content modified"));
                     }
                     facts.retain(|f| f.workspace_id == r.workspace_id && f.revision == r.revision);

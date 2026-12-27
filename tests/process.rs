@@ -265,9 +265,31 @@ fn candidates_are_opt_in_h1_pages() {
 }
 #[test]
 fn routes_adapter_limits_to_negotiated_snapshot() {
+    let result = route_response(&hyper_lsp_core::conformance::fixture_host().1);
+    assert_eq!(result["result"]["items"], fixture()["routes"]);
+}
+
+#[test]
+fn retired_route_snapshot_reports_content_modified() {
+    use hyper_lsp_core::*;
+    let rt = shared::Runtime::new(
+        fixture()["request"]["workspaceId"].as_str().unwrap(),
+        "file:///fixture/",
+        std::sync::Arc::new(Budget::new(4096)),
+    )
+    .unwrap();
+    let h = rt.session("S1").unwrap().handle();
+    rt.try_revoke().unwrap();
+    let response = route_response(&h);
+    assert_eq!(response["error"]["code"], -32801);
+    assert!(response.get("result").is_none());
+}
+
+fn route_response(h: &hyper_lsp_core::Handle) -> Value {
     use hyper_lsp_core::*;
     let mut input = vec![];
     let mut r = fixture()["request"].clone();
+    r["revision"] = h.revision().into();
     r["operation"] = "routes".into();
     r["query"] = "/users".into();
     for msg in [
@@ -282,7 +304,7 @@ fn routes_adapter_limits_to_negotiated_snapshot() {
     let mut output = vec![];
     protocol::serve_with_routes(
         &Navigation,
-        &conformance::fixture_host().1,
+        h,
         "S1",
         input.as_slice(),
         &mut output,
@@ -297,7 +319,7 @@ fn routes_adapter_limits_to_negotiated_snapshot() {
     )
     .unwrap();
     let raw = String::from_utf8(output).unwrap();
-    let result: Value = serde_json::from_str(
+    serde_json::from_str(
         raw.split("Content-Length: ")
             .nth(2)
             .unwrap()
@@ -305,8 +327,7 @@ fn routes_adapter_limits_to_negotiated_snapshot() {
             .unwrap()
             .1,
     )
-    .unwrap();
-    assert_eq!(result["result"]["items"], fixture()["routes"]);
+    .unwrap()
 }
 #[test]
 fn reusable_cli_respects_authorized_root_and_query_budget() {

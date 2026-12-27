@@ -187,7 +187,7 @@ impl<'a> Delivery<'a> {
         {
             return reject(Status::Error);
         }
-        if page.revision != r.revision || h.revision() != r.revision {
+        if page.revision != r.revision || !h.matches_revision(r.revision) {
             return reject(Status::Stale);
         }
         if !matches!(page.status, Status::Ok | Status::Partial) {
@@ -217,7 +217,7 @@ impl<'a> Delivery<'a> {
         if c.cancelled() {
             return reject(Status::Cancelled);
         }
-        if h.revision() != r.revision {
+        if !h.matches_revision(r.revision) {
             return reject(Status::Stale);
         }
         if let (Some(d), Some(before)) = (&r.document, original) {

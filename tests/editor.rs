@@ -112,3 +112,38 @@ fn scoped_continuations_and_late_results() {
         Status::Stale
     );
 }
+
+#[test]
+fn retired_session_cannot_publish_complete_project_diagnostics() {
+    struct Empty;
+    impl EditorProvider for Empty {
+        fn capabilities(&self) -> Capabilities {
+            Fake.capabilities()
+        }
+        fn query(&self, _: &Handle, _: &Query, _: &Cancellation) -> Outcome<Batch> {
+            Ok(Batch::default())
+        }
+    }
+    let rt = shared::Runtime::new(
+        "fixture",
+        "file:///fixture/",
+        std::sync::Arc::new(Budget::new(4096)),
+    )
+    .unwrap();
+    let h = rt.session("S1").unwrap().handle();
+    let c = Cancellation::default();
+    let run = |handle: &Handle| {
+        let ed = Editor::new(handle, "S1", &|| 0, Some(&Empty));
+        let ticket = ed.query("project", None, Action::Diagnostics(Scope::Project), 1);
+        ed.run(ticket, &c)
+    };
+    assert!(run(&h).complete);
+    h.release(Some("S1"));
+    let replacement = rt.session("S1").unwrap().handle();
+    assert!(run(&replacement).complete);
+    let stale = run(&h);
+    assert_eq!(stale.status, Status::Stale);
+    assert!(!stale.complete && stale.items.is_empty() && stale.next.is_none());
+    rt.try_revoke().unwrap();
+    assert_eq!(run(&replacement).status, Status::Stale);
+}

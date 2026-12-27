@@ -303,12 +303,30 @@ impl<'a> Delivery<'a> {
                 Operation::Definition | Operation::Implementation | Operation::TypeDefinition
             );
             for item in &page.items {
-                match h.read(&r.session_id, &item.uri) {
+                if c.cancelled() {
+                    return reject(Status::Cancelled);
+                }
+                let text = match h.read(&r.session_id, &item.uri) {
                     Ok(target) if target.revision != r.revision => return reject(Status::Stale),
-                    Ok(_) => {}
-                    Err(Error::Denied | Error::Missing)
-                        if allow_dependency && h.read_dependency(&item.uri).is_ok() => {}
+                    Ok(target) => target.text,
+                    Err(Error::Denied | Error::Missing) if allow_dependency => {
+                        if c.cancelled() {
+                            return reject(Status::Cancelled);
+                        }
+                        if !h.matches_revision(r.revision) {
+                            return reject(Status::Stale);
+                        }
+                        let Ok(text) = h.read_dependency(&item.uri) else {
+                            return reject(Status::Error);
+                        };
+                        text
+                    }
                     Err(_) => return reject(Status::Error),
+                };
+                if (allow_dependency || r.operation == Operation::References)
+                    && !valid_endpoints(&text, &mut [item.range.start, item.range.end])
+                {
+                    return reject(Status::Error);
                 }
             }
         }

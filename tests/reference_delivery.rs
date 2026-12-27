@@ -308,3 +308,125 @@ fn implementations_preserve_partial_and_reauthorize_every_dependency() {
     assert_eq!(denied.status, Status::Error);
     assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn ungrouped_navigation_rejects_a_split_surrogate_in_any_target() {
+    for operation in [
+        Operation::Definition,
+        Operation::TypeDefinition,
+        Operation::Implementation,
+        Operation::References,
+    ] {
+        let (_, session, r) = setup(operation);
+        let bound = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
+        let legacy = Handle {
+            workspace: r.workspace_id.clone(),
+            host: Arc::new(Adapter(
+                session.handle_with_files(Arc::new(TargetFiles(|_: &str| {}))),
+                None,
+            )),
+        };
+        for h in [&legacy, &bound] {
+            if h.has_manifest()
+                && matches!(operation, Operation::Implementation | Operation::References)
+            {
+                continue;
+            }
+            let c = Cancellation::default();
+            let run = |items| Delivery::begin(h, &r, &c).finish(r.page(Status::Ok, items));
+            let mut rows = items(0, 3);
+            assert_eq!(run(rows.clone()).items, rows);
+            rows[2].range.start.character = 1;
+            let bad = run(rows);
+            assert_eq!(
+                bad.status,
+                Status::Error,
+                "{operation:?} manifest={}",
+                h.has_manifest()
+            );
+            assert!(!bad.complete && bad.items.is_empty() && bad.next_cursor.is_none());
+        }
+    }
+}
+
+#[test]
+fn definition_checks_the_granted_dependency_text_and_rejects_missing_paths() {
+    let (_, _, r) = setup(Operation::Definition);
+    let host = MemoryHost::new(
+        "file:///fixture/",
+        4096,
+        r.revision,
+        [(SOURCE.into(), "run".into())].into(),
+    )
+    .with_dependencies([(EXTERNAL.into(), "😀run".into())].into());
+    let h = Handle {
+        workspace: r.workspace_id.clone(),
+        host: Arc::new(host),
+    };
+    let c = Cancellation::default();
+    let run = |items| Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
+    let mut rows = items(0, 1);
+    rows[0].uri = EXTERNAL.into();
+    assert_eq!(run(rows.clone()).items, rows);
+    rows[0].range.end.character = 6;
+    assert_eq!(run(rows.clone()).status, Status::Error);
+    rows[0].range.end.character = 5;
+    rows[0].uri = "file:///dependency/missing".into();
+    assert_eq!(run(rows).status, Status::Error);
+}
+
+#[test]
+fn legacy_final_source_failure_discards_every_navigation_result() {
+    struct FilesAtExit {
+        seen: AtomicUsize,
+        event: &'static str,
+        cancel: Cancellation,
+        rt: Runtime,
+    }
+    impl WorkspaceFiles for FilesAtExit {
+        fn visit(&self, _: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            visit(A)?;
+            visit(SOURCE)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            if uri == SOURCE && self.seen.fetch_add(1, Ordering::Relaxed) == 1 {
+                match self.event {
+                    "cancel" => self.cancel.cancel(),
+                    "revoke" => self.rt.try_revoke()?,
+                    _ => return Err(Error::Missing),
+                }
+            }
+            Ok("😀run".into())
+        }
+    }
+    for operation in [
+        Operation::Definition,
+        Operation::Implementation,
+        Operation::References,
+    ] {
+        for (event, expected) in [
+            ("cancel", Status::Cancelled),
+            ("revoke", Status::Stale),
+            ("missing", Status::Stale),
+        ] {
+            let (rt, s, mut r) = setup(operation);
+            rt.apply(&[Change::Deleted { uri: SOURCE.into() }]).unwrap();
+            r.revision = s.revision();
+            let c = Cancellation::default();
+            let files = Arc::new(FilesAtExit {
+                seen: 0.into(),
+                event,
+                cancel: c.clone(),
+                rt,
+            });
+            let h = Handle {
+                workspace: r.workspace_id.clone(),
+                host: Arc::new(Adapter(s.handle_with_files(files.clone()), None)),
+            };
+            let result = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 1)));
+            assert_eq!(files.seen.load(Ordering::Relaxed), 2);
+            assert_eq!(result.status, expected);
+            assert!(!result.complete && result.items.is_empty() && result.next_cursor.is_none());
+        }
+    }
+}

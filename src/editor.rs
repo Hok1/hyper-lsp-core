@@ -278,18 +278,18 @@ impl<'a> Editor<'a> {
         }
         Ok(())
     }
-    fn text(&self, d: &Document) -> Outcome<Arc<str>> {
+    fn text(&self, d: &Document, revision: u64) -> Outcome<Arc<str>> {
         let snap = self
             .h
             .read(self.session, &d.uri)
             .map_err(|_| Status::Stale)?;
-        if snap.version != d.version {
+        if snap.version != d.version || snap.revision != revision {
             return Err(Status::Stale);
         }
         Ok(snap.text)
     }
-    fn location(&self, l: &Location) -> Outcome<()> {
-        offsets(&self.text(&l.document)?, l.range)?;
+    fn location(&self, l: &Location, revision: u64) -> Outcome<()> {
+        offsets(&self.text(&l.document, revision)?, l.range)?;
         Ok(())
     }
     fn execute(&self, t: &Ticket, c: &Cancellation) -> Outcome<Batch> {
@@ -311,7 +311,7 @@ impl<'a> Editor<'a> {
         let text = q
             .document
             .as_ref()
-            .map(|d| self.text(d))
+            .map(|d| self.text(d, q.revision))
             .transpose()?
             .unwrap_or_default();
         match &q.action {
@@ -333,7 +333,7 @@ impl<'a> Editor<'a> {
                     if !seen.insert(&d.uri) {
                         return Err(Status::Error);
                     }
-                    self.text(d)?;
+                    self.text(d, q.revision)?;
                 }
             }
             _ => {}
@@ -385,7 +385,7 @@ impl<'a> Editor<'a> {
                     },
                 ) => {
                     offsets(&text, *declaration)?;
-                    self.location(source)?;
+                    self.location(source, q.revision)?;
                 }
                 (
                     Action::Diagnostics(scope),
@@ -398,9 +398,9 @@ impl<'a> Editor<'a> {
                     {
                         return Err(Status::Error);
                     }
-                    self.location(location)?;
+                    self.location(location, q.revision)?;
                     for l in related {
-                        self.location(l)?;
+                        self.location(l, q.revision)?;
                     }
                 }
                 (Action::CodeActions { .. }, Entry::CodeAction { id, edits, .. })
@@ -420,6 +420,16 @@ impl<'a> Editor<'a> {
                 }
                 _ => return Err(Status::Error),
             }
+        }
+        // A legacy host can reopen a different overlay with the same version
+        // without advancing its saved revision. Confirm even empty responses.
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
+        if let Some(d) = &q.document
+            && self.text(d, q.revision)? != text
+        {
+            return Err(Status::Stale);
         }
         Ok(b)
     }

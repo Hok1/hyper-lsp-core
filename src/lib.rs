@@ -190,6 +190,30 @@ fn valid_endpoints(text: &str, points: &mut [Position]) -> bool {
     true
 }
 
+fn checked_dependency(
+    h: &Handle,
+    revision: u64,
+    c: &Cancellation,
+    uri: &str,
+) -> std::result::Result<Arc<str>, Status> {
+    let check = || {
+        let current = !c.cancelled() && h.matches_revision(revision);
+        if c.cancelled() {
+            Err(Status::Cancelled)
+        } else if !current {
+            Err(Status::Stale)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let text = h.read_dependency(uri);
+    // A failed grant lookup can itself race a session or workspace change.
+    // Classify the snapshot before interpreting the individual read result.
+    check()?;
+    text.map_err(|_| Status::Error)
+}
+
 fn check_manifest_targets(
     h: &Handle,
     r: &Request,
@@ -228,14 +252,7 @@ fn check_manifest_targets(
             Err(Error::Denied | Error::Missing) if r.operation == Operation::Implementation => {
                 // External grants do not share the manifest's lifetime. Leave
                 // this URI pending so each occurrence must reauthorize.
-                if !h.matches_revision(r.revision) {
-                    return Err(Status::Stale);
-                }
-                let dependency = h.read_dependency(uri);
-                if c.cancelled() {
-                    return Err(Status::Cancelled);
-                }
-                let text = dependency.map_err(|_| Status::Error)?;
+                let text = checked_dependency(h, r.revision, c, uri)?;
                 if !valid_endpoints(&text, &mut [item.range.start, item.range.end]) {
                     return Err(Status::Error);
                 }
@@ -310,16 +327,10 @@ impl<'a> Delivery<'a> {
                     Ok(target) if target.revision != r.revision => return reject(Status::Stale),
                     Ok(target) => target.text,
                     Err(Error::Denied | Error::Missing) if allow_dependency => {
-                        if c.cancelled() {
-                            return reject(Status::Cancelled);
+                        match checked_dependency(h, r.revision, c, &item.uri) {
+                            Ok(text) => text,
+                            Err(status) => return reject(status),
                         }
-                        if !h.matches_revision(r.revision) {
-                            return reject(Status::Stale);
-                        }
-                        let Ok(text) = h.read_dependency(&item.uri) else {
-                            return reject(Status::Error);
-                        };
-                        text
                     }
                     Err(_) => return reject(Status::Error),
                 };

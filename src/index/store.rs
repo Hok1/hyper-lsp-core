@@ -129,6 +129,16 @@ impl Store {
             .map_err(|_| Error::Unavailable)?;
         exclusive.try_lock().map_err(|_| Error::Conflict)?;
         let clean = exclusive.metadata().map_err(|_| Error::Denied)?.len() == 1;
+        // A hot rollback journal can make even the read-only schema probe
+        // require recovery. Do not turn a fenced grant into a memory fallback.
+        if !clean
+            && dir
+                .join("index-v1.sqlite-journal")
+                .try_exists()
+                .map_err(|_| Error::Denied)?
+        {
+            return Err(Error::Denied);
+        }
         // Versioned identity prevents opening a legacy workspace as a trusted cache.
         let identity =
             serde_json::to_string(&("shared-v1", scope, root)).map_err(|_| Error::Invalid)?;

@@ -42,7 +42,11 @@ fn child(dir: &Path, phase: &str) -> ! {
             config: "test".into(),
             version,
         };
+        let before_write = version == 2 && phase == "before";
         rt.install(id.clone(), 800_000, move |uri, _, _| {
+            if before_write && uri == uris[1] {
+                process::exit(70);
+            }
             // Force dirty pages beyond the SQLite page cache before COMMIT.
             let size = if version == 2 && uri == uris[0] {
                 700_000
@@ -69,7 +73,7 @@ fn interrupted_batch_never_reopens_a_mixed_generation() {
     if let Ok(phase) = std::env::var(PHASE) {
         child(&path(process::id()), &phase);
     }
-    for (phase, code, expected) in [("during", 71, 1), ("after", 72, 2)] {
+    for (phase, code, expected) in [("before", 70, 1), ("during", 71, 1), ("after", 72, 2)] {
         let mut worker = process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -90,7 +94,7 @@ fn interrupted_batch_never_reopens_a_mixed_generation() {
                 Ok(rt) => panic!("{phase} {grant}: {:?}", rt.cache_stats()),
             }
         }
-        // Only after the Core checks, allow SQLite to recover this disposable copy.
+        // Only after the Core checks, allow SQLite to recover this test database.
         let db = rusqlite::Connection::open(dir.join("index-v1.sqlite")).unwrap();
         let integrity: String = db
             .query_row("PRAGMA quick_check", [], |r| r.get(0))

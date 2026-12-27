@@ -70,3 +70,13 @@ jobs:
           name: implementation-windows
           path: implementation.jsonl
           if-no-files-found: error
+      - if: matrix.flags == '--all-features' && github.ref == 'refs/heads/bench/core-manifest-scale'
+        name: Synthetic authorized manifest scale
+        shell: pwsh
+        run: ./examples/manifest-scale.ps1
+      - if: always() && matrix.flags == '--all-features' && github.ref == 'refs/heads/bench/core-manifest-scale'
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-scale-windows
+          path: manifest-scale.jsonl
+          if-no-files-found: warn

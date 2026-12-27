@@ -296,3 +296,48 @@ fn manifest_read_cannot_deliver_after_revocation_during_validation() {
     assert!(matches!(s.read("s", uri), Err(Error::Denied)));
     assert!(matches!(result, Err(Error::Stale | Error::Denied)));
 }
+
+#[cfg(windows)]
+#[test]
+fn joint_memory_reads_reuse_only_unpinned_budgeted_facts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let budget = Arc::new(Budget::new(4096));
+    let rt = Runtime::new("tree", "file:///w/", budget.clone()).unwrap();
+    let id = Analysis {
+        provider: "demo".into(),
+        version: 1,
+        config: "a".into(),
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    rt.install(id.clone(), 512, move |_, text, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(text.repeat(64).into_bytes())
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let h = s.handle_with_files(Arc::new(Files));
+    let c = Cancellation::default();
+    let read = |i| {
+        let uri = format!("file:///w/{i:05}");
+        let pair = h.read_with_facts("s", &id, &uri, &c).unwrap();
+        assert_eq!(pair.facts.as_slice(), b"base".repeat(64));
+        assert!(budget.in_use() <= 4096);
+        pair
+    };
+    drop(read(0));
+    let pinned = read(0);
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    for i in 1..=222 {
+        drop(read(i));
+    }
+    drop(read(0));
+    assert_eq!(count.load(Ordering::Relaxed), 223);
+    drop(read(1));
+    assert_eq!(count.load(Ordering::Relaxed), 224);
+    assert!(s.list().is_empty());
+    drop(pinned);
+    drop(h);
+    drop(s);
+    assert_eq!(budget.in_use(), 0);
+}

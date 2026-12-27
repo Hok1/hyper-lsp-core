@@ -1,0 +1,61 @@
+name: Rust clean session handoff evidence
+on:
+  push:
+    branches: [bench/clean-real]
+permissions:
+  contents: read
+jobs:
+  actual:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-rust-lsp
+          ref: 6f6c54d6bb204e4654aebfc9f3b9d1d164301293
+          path: target/provider
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/Awesome-Agent-Workflow
+          ref: bd36090328ecf62f6df3fdef014335bd7d85352d
+          persist-credentials: false
+          path: target/app/public
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /desktop/src-tauri/**/*.rs
+            /desktop/src-tauri/**/Cargo.toml
+      - working-directory: target/app
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil
+          root=Path('public/desktop/src-tauri')
+          paths=sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and (p.suffix=='.rs' or p.name=='Cargo.toml'))
+          assert len(paths)==245
+          Path('snapshot.txt').write_text('\n'.join(paths),encoding='utf8')
+          for name in ('src','tests'): shutil.copytree('../provider/'+name,name)
+          for name in ('Cargo.toml','Cargo.lock','profile_owner.py','measure.rs'): shutil.copyfile('../provider/'+name,name)
+          def patch(file,a,b):
+              p=Path(file)
+              s=p.read_text(encoding='utf8')
+              assert s.count(a)==1,a
+              p.write_text(s.replace(a,b),encoding='utf8')
+          rev='3876c56f11deab65f8e7d95dd2940c8040a31fe2'
+          patch('Cargo.toml',f'git = "https://github.com/Hok1/hyper-lsp-core", rev = "{rev}"','path = "../.."')
+          patch('Cargo.lock',f'source = "git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}"\n','')
+          patch('measure.rs','["keep","overlap","gap","fresh"]','["replace"]')
+          patch('measure.rs','rt.apply(&[Change::Close{session:id.into(),uri:uri.clone()}]).unwrap();','s=s.replace_clean(s.revision(),&c).unwrap();')
+          patch('measure.rs','if phase=="dot" && mode!="keep"','if phase=="dot" && mode!="replace"')
+          patch('measure.rs','if name=="project" && mode=="keep"','if name=="project" && mode=="replace"')
+          patch('measure.rs','let ms=t.elapsed()', 'if phase=="def"{assert_eq!(rust.parses()-parses,0);}let ms=t.elapsed()')
+          patch('measure.rs','println!("guards {mode} ok");','drop((p,h,s,rt,rust));assert_eq!(budget.in_use(),0);println!("guards {mode} ok");')
+      - working-directory: target/app
+        run: |
+          python -I profile_owner.py
+          if ($LASTEXITCODE){exit 1}
+          cargo fetch --locked
+          if ($LASTEXITCODE){exit 1}
+          cargo test -j1 --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture

@@ -45,3 +45,12 @@ jobs:
         with:
           name: core-${{ matrix.os }}
           path: report.jsonl
+      - if: matrix.flags == '--all-features'
+        shell: pwsh
+        run: ./examples/private.ps1 -Shared > shared-residency.jsonl
+      - if: matrix.flags == '--all-features'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-residency-windows
+          path: shared-residency.jsonl
+          if-no-files-found: error

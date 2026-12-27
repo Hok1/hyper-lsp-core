@@ -62,3 +62,11 @@ cargo run --release --locked --offline --all-features --example pipeline
 ```
 
 Windows 在上述构建后执行 `./examples/measure.ps1` 和 `./examples/private.ps1` 可分别采集三轮夹具及磁盘基准数据。查看[第三方依赖声明](THIRD_PARTY.md)。[验收口径](docs/acceptance.md)与[当前缺口](docs/README.md)见交接文档。尚未发布 crate。
+
+### Windows 共享索引驻留采样
+
+在已执行 `cargo fetch --locked` 的 Windows x64 环境运行 `./examples/private.ps1 -Shared > shared-residency.jsonl`。CI 的 `shared-residency-windows` 保存同一命令的三轮原始数据。每轮单独启动一个 Release 测试进程，按 256 个来源、每事务最多 32 行处理 10,274 个合成文件。断言冷建、重开、单改分别提取 10,274、0、1 次，逐字节检查输出与关闭后的租约归还。
+
+`samplesMsBytes` 记录启动后毫秒数和该进程的 Private Working Set 字节数，约每 25 ms 采样，可能漏掉短峰。`results` 包含各阶段时间、事务数、租约峰值和磁盘采样。三类合成数据使用同一个流式编码器，包含测试框架与夹具开销，未加载实际语言分析器、Desktop 或 WebView2。请单独验收 Desktop 进程树的匹配基线增量。
+
+同一进程接着让三个分析回调同时申请并实际填充 1、2、3 MB 缓冲区，保持 250 ms 后分别验证单路取消、整组撤权，最后保留 250 ms 观察窗口。测试内时间从测试函数开始计算，外部采样从进程启动后计算，两者有启动偏差。观察窗口只用于短时采样，不代表长期闲置或无泄漏证明。

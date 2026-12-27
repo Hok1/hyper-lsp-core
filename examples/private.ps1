@@ -1,3 +1,4 @@
+param([switch]$Shared)
 $ErrorActionPreference = 'Stop'
 if ([IntPtr]::Size -ne 8) { throw 'This sampler requires 64-bit Windows' }
 if (-not ('HyperPrivate' -as [type])) {
@@ -19,14 +20,26 @@ public static class HyperPrivate {
 }
 "@
 }
-$driver = (Resolve-Path 'target/release/examples/pipeline.exe').Path
+if ($Shared) {
+    $build = cargo test --offline --locked --release --all-features -j1 --test persisted_facts --no-run --message-format=json
+    if ($LASTEXITCODE) { throw 'Shared fixture build failed' }
+    $driver = @($build | ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.target.name -eq 'persisted_facts' -and $_.executable } |
+        ForEach-Object { $_.executable })
+    if ($driver.Count -ne 1) { throw 'Expected a single persistence test binary' }
+    $driver = $driver[0]
+} else {
+    $driver = (Resolve-Path 'target/release/examples/pipeline.exe').Path
+}
 foreach ($round in 1..3) {
     $p = [Diagnostics.Process]::new()
     $p.StartInfo.FileName = $driver
+    if ($Shared) { $p.StartInfo.Arguments = '--ignored --exact elastic_mixed_residency --nocapture' }
     $p.StartInfo.UseShellExecute = $false
     $p.StartInfo.CreateNoWindow = $true
     $p.StartInfo.RedirectStandardOutput = $true
     [void]$p.Start()
+    $output = $p.StandardOutput.ReadToEndAsync()
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $samples = [Collections.Generic.List[object]]::new()
     while (!$p.HasExited) {
@@ -37,13 +50,16 @@ foreach ($round in 1..3) {
     $p.WaitForExit()
     if ($p.ExitCode -ne 0 -or !$samples.Count) { throw 'Pipeline or sampling failed' }
     $values = @($samples | ForEach-Object { $_[1] } | Sort-Object)
-    $lines = $p.StandardOutput.ReadToEnd().Trim() -split '\r?\n'
+    $lines = $output.GetAwaiter().GetResult().Trim() -split '\r?\n'
     $p.Dispose()
+    if ($Shared -and !($lines -match '^test result: ok\. 1 passed;')) {
+        throw 'Isolated residency fixture did not run'
+    }
     [ordered]@{
         round = $round
         peakPrivateBytes = $values[-1]
         medianPrivateBytes = $values[[int][Math]::Floor($values.Count / 2)]
-        results = @($lines | ForEach-Object { $_ | ConvertFrom-Json })
+        results = @(if ($Shared) { $lines } else { $lines | ForEach-Object { $_ | ConvertFrom-Json } })
         samplesMsBytes = $samples
     } | ConvertTo-Json -Compress -Depth 5
 }

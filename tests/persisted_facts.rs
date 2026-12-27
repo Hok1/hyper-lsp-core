@@ -682,6 +682,21 @@ fn released_rows_still_obey_deletion_rescan_invalidation_and_revocation() {
 
 #[test]
 fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
+    mixed_workspace(false);
+}
+
+#[test]
+#[ignore = "isolated release process sampled by examples/private.ps1 -Shared"]
+fn elastic_mixed_residency() {
+    let start = std::time::Instant::now();
+    mixed_workspace(true);
+    println!("mixed concurrency_start_ms={}", start.elapsed().as_millis());
+    mixed_leases(Some(start));
+    println!("mixed shutdown_ms={}", start.elapsed().as_millis());
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+fn mixed_workspace(elastic: bool) {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     const LIMIT: u64 = 100_000_000;
@@ -730,16 +745,25 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
         });
         let start = Instant::now();
         let calls = Arc::new(AtomicUsize::new(0));
-        let rt = Runtime::open_cached(
-            SCOPE,
-            ROOT,
-            Arc::new(Budget::new(100_000_000)),
-            &dir.0,
-            LIMIT,
-        )
-        .unwrap();
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, LIMIT).unwrap();
         for lang in ["java", "web", "rust"] {
             let n = calls.clone();
+            if elastic {
+                rt.install_elastic(key(lang), move |_, text, _, out| {
+                    n.fetch_add(1, Ordering::Relaxed);
+                    let chunk = [text.as_bytes()[0]; 512];
+                    let mut left = text[1..].parse::<usize>().unwrap();
+                    while left > 0 {
+                        let bytes = left.min(chunk.len());
+                        out.append(&chunk[..bytes])?;
+                        left -= bytes;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                continue;
+            }
             rt.install(key(lang), 65536, move |_, text, _| {
                 n.fetch_add(1, Ordering::Relaxed);
                 Ok(vec![
@@ -780,10 +804,12 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
                 let t = Instant::now();
                 let facts = s.facts_batch(&views, &c).unwrap();
                 timings.push(t.elapsed());
+                assert_eq!(facts.len(), rows.len());
                 commits += usize::from(rt.cache_stats().unwrap().writes > before);
                 for (i, (f, (_, _, size))) in facts.iter().zip(rows).enumerate() {
                     assert_eq!(f.as_slice().len(), *size);
-                    assert_eq!(f.as_slice()[0], marker(part * 32 + i) as u8);
+                    let expected = marker(part * 32 + i) as u8;
+                    assert!(f.as_slice().iter().all(|&b| b == expected));
                 }
                 let t = Instant::now();
                 assert!(Arc::ptr_eq(&facts[0], &s.facts(&views[0], &c).unwrap()));
@@ -803,6 +829,11 @@ fn bounded_mixed_workspace_survives_restart_and_one_web_edit() {
         let elapsed = start.elapsed();
         done.store(true, Ordering::Relaxed);
         let peak = sampler.join().unwrap();
+        assert_eq!(budget.in_use(), 0);
+        println!(
+            "mixed {phase} elastic={elastic} lease_peak={} remaining=0",
+            budget.peak()
+        );
         timings.sort();
         println!(
             "mixed {phase} batches={} writing_batches={commits} resolve_total={:?} p95={:?} max={:?} hot_query_max={query:?}",
@@ -1606,6 +1637,10 @@ fn mixed_upgrade_and_atomic_pressure() {
 
 #[test]
 fn mixed_live_leases_cancel_and_revoke() {
+    mixed_leases(None);
+}
+
+fn mixed_leases(sample: Option<std::time::Instant>) {
     use std::sync::mpsc;
     use std::time::Duration;
     for revoke in [false, true] {
@@ -1616,12 +1651,16 @@ fn mixed_live_leases_cancel_and_revoke() {
         for (i, (name, _)) in LANES.iter().enumerate() {
             let ready = ready.clone();
             rt.install_elastic(key(name), move |_, _, _, out| {
-                let _scratch = out.scratch((i + 1) * 1_000_000)?;
+                let bytes = (i + 1) * 1_000_000;
+                let _scratch = out.scratch(bytes)?;
+                let touched = sample.map(|_| vec![42u8; bytes]);
+                std::hint::black_box(&touched);
                 out.append(b"Item")?;
                 let (resume, wait) = mpsc::channel();
                 ready.send(resume).map_err(|_| Error::Unavailable)?;
                 wait.recv_timeout(Duration::from_secs(15))
                     .map_err(|_| Error::Unavailable)?;
+                drop(std::hint::black_box(touched));
                 Ok(())
             })
             .unwrap();
@@ -1646,6 +1685,13 @@ fn mixed_live_leases_cancel_and_revoke() {
                 .collect();
             let live = budget.in_use();
             assert!(live >= 6_000_000 + 524288);
+            if let Some(start) = sample {
+                println!(
+                    "mixed revoke={revoke} held_ms={}",
+                    start.elapsed().as_millis()
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
             if revoke {
                 rt.try_revoke().unwrap()
             } else {

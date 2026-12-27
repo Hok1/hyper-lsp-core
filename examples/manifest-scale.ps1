@@ -15,7 +15,7 @@ foreach ($n in 10000,30000) {
         $rows = @($result | Where-Object { $_ -match '^SCALE ' } | ForEach-Object { $_.Substring(6) })
         $rows | Add-Content -LiteralPath $report -Encoding utf8
         if ($code -or !($result -match '^test result: ok\. 1 passed;')) { throw "Scale $n $mode failed" }
-        $expected = if ($mode -eq 'memory') { 9 } else { 8 }
+        $expected = if ($mode -eq 'memory') { 10 } else { 9 }
         if ($rows.Count -ne $expected) { throw 'Incomplete receipt' }
     }
 }

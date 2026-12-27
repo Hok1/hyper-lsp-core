@@ -15,6 +15,7 @@ use std::{
 const ROOT: &str = "file:///fixture/";
 const LIMIT: usize = 100_000_000;
 const PAGE: usize = 128;
+const TRIALS: usize = 20;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -197,10 +198,8 @@ fn traverse(
     .unwrap();
     seen
 }
-fn pages(s: &Arc<Session>, files: &Arc<Manifest>, id: &Analysis) {
-    let h = s.handle_with_files(files.clone());
-    let c = Cancellation::default();
-    let mut r = Request {
+fn symbol_query(h: &Handle) -> Request {
+    Request {
         contract: "H1".into(),
         request_id: "1".into(),
         workspace_id: h.workspace.clone(),
@@ -213,72 +212,111 @@ fn pages(s: &Arc<Session>, files: &Arc<Manifest>, id: &Analysis) {
         include_declaration: None,
         limit: Some(PAGE),
         cursor: None,
-    };
-    let mut seen = 0;
-    let mut item = conformance::fixture_host().0.targets.remove(0);
-    item.provider_id = id.provider.clone();
-    for group in files.uris.chunks(PAGE) {
-        let guard = Delivery::begin(&h, &r, &c);
-        let mut items = Vec::new();
-        for uri in group {
-            let pair = h.read_with_facts("s", id, uri, &c).unwrap();
-            assert_row(&pair.facts, seen, false);
-            item.uri = uri.clone();
-            item.name = std::str::from_utf8(&pair.facts.as_slice()[..6])
-                .unwrap()
-                .into();
-            let (line, txt) = pair
-                .snapshot
-                .text
-                .lines()
-                .enumerate()
-                .find(|(_, v)| v.contains(&item.name))
-                .unwrap();
-            let pos = |character| Position {
-                line: line as u32,
-                character,
-            };
-            let start = txt.find(&item.name).unwrap() as u32;
-            item.range = Range {
-                start: pos(start),
-                end: pos(start + 6),
-            };
-            items.push(item.clone());
-            seen += 1;
-        }
-        let mut page = r.page(Status::Ok, items);
-        if seen < files.uris.len() {
-            page.next_cursor = Some(format!("{}:{seen}", r.revision));
-        }
-        let page = guard.finish(page);
-        assert_eq!(page.status, Status::Ok);
-        assert!(page.complete);
-        assert_eq!(page.items.len(), group.len());
-        for (it, uri) in page.items.iter().zip(group) {
-            assert_eq!(&it.uri, uri);
-        }
-        r.cursor = page.next_cursor;
-        assert_eq!(r.cursor.is_some(), seen < files.uris.len());
     }
-    assert_eq!(seen, files.uris.len());
-    assert_eq!(item.name, format!("A{:05}", seen - 1));
-    let mut visited = 0;
-    let guard = Delivery::begin(&h, &r, &c);
-    let result = h.visit_files("s", h.revision(), &c, &mut |uri| {
-        let _row = h.read_with_facts("s", id, uri, &c)?;
-        visited += 1;
-        if visited == PAGE {
-            c.cancel();
+}
+
+fn pages(s: &Arc<Session>, files: &Arc<Manifest>, id: &Analysis) -> serde_json::Value {
+    let mut first = Vec::new();
+    let mut durations = Vec::new();
+    let mut full = 0;
+    for trial in 0..TRIALS {
+        let begin = Instant::now();
+        let h = s.handle_with_files(files.clone());
+        let c = Cancellation::default();
+        let mut r = symbol_query(&h);
+        let scope = serde_json::to_string(&r).unwrap();
+        let mut seen = 0;
+        let mut item = conformance::fixture_host().0.targets.remove(0);
+        item.provider_id = id.provider.clone();
+        loop {
+            let t = Instant::now();
+            let offset = r.cursor.as_ref().map_or(0, |token| {
+                let (at, binding) = token.split_once(':').unwrap();
+                assert_eq!(binding, scope);
+                at.parse::<usize>().unwrap()
+            });
+            assert_eq!(offset, seen);
+            let group = &files.uris[offset..(offset + PAGE).min(files.uris.len())];
+            let guard = Delivery::begin(&h, &r, &c);
+            let mut items = Vec::new();
+            for uri in group {
+                let pair = h.read_with_facts("s", id, uri, &c).unwrap();
+                assert_row(&pair.facts, seen, false);
+                item.uri = uri.clone();
+                item.name = std::str::from_utf8(&pair.facts.as_slice()[..6])
+                    .unwrap()
+                    .into();
+                let (line, txt) = pair
+                    .snapshot
+                    .text
+                    .lines()
+                    .enumerate()
+                    .find(|(_, v)| v.contains(&item.name))
+                    .unwrap();
+                let pos = |character| Position {
+                    line: line as u32,
+                    character,
+                };
+                let start = txt.find(&item.name).unwrap() as u32;
+                item.range = Range {
+                    start: pos(start),
+                    end: pos(start + 6),
+                };
+                items.push(item.clone());
+                seen += 1;
+            }
+            let mut page = r.page(Status::Ok, items);
+            if seen < files.uris.len() {
+                page.next_cursor = Some(format!("{seen}:{scope}"));
+            }
+            let page = guard.finish(page);
+            assert_eq!(page.status, Status::Ok);
+            assert!(page.complete);
+            assert_eq!(page.items.len(), group.len());
+            for (it, uri) in page.items.iter().zip(group) {
+                assert_eq!(&it.uri, uri);
+            }
+            r.cursor = page.next_cursor;
+            assert_eq!(r.cursor.is_some(), seen < files.uris.len());
+            if offset == 0 {
+                first.push(begin.elapsed().as_micros() as u64);
+            }
+            if trial == 0 {
+                durations.push(t.elapsed().as_micros() as u64);
+            }
+            if r.cursor.is_none() || trial != 0 {
+                break;
+            }
         }
-        Ok(())
-    });
-    assert_eq!(result, Err(Error::Cancelled));
-    assert_eq!(visited, PAGE);
-    let mut late = r.page(Status::Ok, vec![item]);
-    late.next_cursor = Some("late".into());
-    let cancelled = guard.finish(late);
-    assert_eq!(cancelled.status, Status::Cancelled);
-    assert!(cancelled.items.is_empty() && cancelled.next_cursor.is_none());
+        if trial != 0 {
+            assert_eq!(seen, PAGE);
+            assert!(r.cursor.is_some());
+            continue;
+        }
+        full = begin.elapsed().as_micros() as u64;
+        assert_eq!(seen, files.uris.len());
+        assert_eq!(item.name, format!("A{:05}", seen - 1));
+        let mut visited = 0;
+        let guard = Delivery::begin(&h, &r, &c);
+        let result = h.visit_files("s", h.revision(), &c, &mut |uri| {
+            let _row = h.read_with_facts("s", id, uri, &c)?;
+            visited += 1;
+            if visited == PAGE {
+                c.cancel();
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(visited, PAGE);
+        let mut late = r.page(Status::Ok, vec![item]);
+        late.next_cursor = Some("late".into());
+        let cancelled = guard.finish(late);
+        assert_eq!(cancelled.status, Status::Cancelled);
+        assert!(cancelled.items.is_empty() && cancelled.next_cursor.is_none());
+    }
+    let mut sorted = first.clone();
+    sorted.sort_unstable();
+    json!({"first_us":first,"first_p95_us":sorted[18],"all_us":full,"each_page_us":durations})
 }
 
 fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, reopen: bool) {
@@ -295,7 +333,7 @@ fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, re
     let phases: &[&str] = if reopen {
         &["reopen", "edit"]
     } else {
-        &["cold", "warm", "pages"]
+        &["cold", "warm", "pages", "read_control"]
     };
     for &phase in phases {
         let mut previous = CacheStats::default();
@@ -332,10 +370,23 @@ fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, re
                 ));
             }
             let batch = disk && phase == "cold";
+            let mut streaming = serde_json::Value::Null;
             if batch {
                 persisted(rt, s, files, &id, &c);
             } else if phase == "pages" {
-                pages(s, files, &id);
+                streaming = pages(s, files, &id);
+            } else if phase == "read_control" {
+                let h = s.handle_with_files(files.clone());
+                let mut seen = 0;
+                h.visit_files("s", h.revision(), &c, &mut |uri| {
+                    assert_eq!(uri, files.uris[seen]);
+                    let snap = h.read("s", uri)?;
+                    assert_eq!(&*snap.text, fixture(seen, false).2);
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(seen, n);
             } else {
                 assert_eq!(traverse(s, files, &id, phase == "edit", &c), n);
             }
@@ -347,7 +398,14 @@ fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, re
             };
             let parsed = calls.load(Relaxed) - before;
             let authorized = files.reads.load(Relaxed) - reads;
-            assert_eq!(authorized, if phase == "pages" { 2 * n + PAGE } else { n });
+            assert_eq!(
+                authorized,
+                if phase == "pages" {
+                    2 * (n + PAGE * (TRIALS - 1)) + PAGE
+                } else {
+                    n
+                }
+            );
             let expected = match phase {
                 "cold" => n,
                 "reopen" if !disk => n,
@@ -359,7 +417,11 @@ fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, re
                 assert_eq!(after.writes - previous.writes, expected as u64);
                 assert_eq!(
                     after.hits - previous.hits,
-                    (n - expected + if phase == "pages" { PAGE } else { 0 }) as u64
+                    if phase == "read_control" {
+                        0
+                    } else {
+                        (n - expected + if phase == "pages" { PAGE * TRIALS } else { 0 }) as u64
+                    }
                 );
             }
             let dir_bytes: u64 = fs::read_dir(db)
@@ -369,7 +431,7 @@ fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, re
             if !disk {
                 assert_eq!(dir_bytes, 0);
             }
-            json!({"verified":n,"reads":authorized,"extractions":parsed,"batch32":if batch{n.div_ceil(32)}else{0},"pages":if phase=="pages"{n.div_ceil(PAGE)}else{0},"tail_page":if phase=="pages"{n%PAGE}else{0},"cancel_at":if phase=="pages"{PAGE}else{0},"hits":after.hits-previous.hits,"writes":after.writes-previous.writes,"db_bytes":after.database_bytes,"dir_bytes":dir_bytes,"page_cache":after.page_cache_bytes,"lease_live":budget.in_use(),"cycle_peak":budget.peak()})
+            json!({"stream":streaming,"verified":n,"reads":authorized,"extractions":parsed,"batch32":if batch{n.div_ceil(32)}else{0},"pages":if phase=="pages"{n.div_ceil(PAGE)}else{0},"tail_page":if phase=="pages"{n%PAGE}else{0},"cancel_at":if phase=="pages"{PAGE}else{0},"hits":after.hits-previous.hits,"writes":after.writes-previous.writes,"db_bytes":after.database_bytes,"dir_bytes":dir_bytes,"page_cache":after.page_cache_bytes,"lease_live":budget.in_use(),"cycle_peak":budget.peak()})
         });
     }
     let (rt, s) = live.unwrap();
@@ -422,7 +484,17 @@ fn cycle(n: usize, mode: &str, root: &Path, db: &Path, files: &Arc<Manifest>, re
             n - 1,
             true,
         );
+        let request = symbol_query(&clean);
+        let pending = Delivery::begin(&clean, &request, &c);
+        let mut page = request.page(
+            Status::Ok,
+            vec![conformance::fixture_host().0.targets.remove(0)],
+        );
+        page.next_cursor = Some("late".into());
         rt.revoke();
+        let rejected = pending.finish(page);
+        assert_eq!(rejected.status, Status::Stale);
+        assert!(rejected.items.is_empty() && rejected.next_cursor.is_none());
         assert!(clean.read_with_facts("s", &id, tail, &c).is_err());
     } else if !disk {
         let peer = Runtime::new("peer", ROOT, budget.clone()).unwrap();

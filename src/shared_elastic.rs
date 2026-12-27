@@ -78,6 +78,24 @@ impl FactWriter<'_> {
         *self.lease = lease;
         Ok(())
     }
+    // A completed stream can stay pinned until the last row of a batch.
+    // Copy at most three bytes per byte reclaimed. Charge both buffers,
+    // without evicting peers or failing an already successful extraction.
+    fn compact(&mut self) {
+        let len = self.bytes.len();
+        let slack = self.bytes.capacity() - len;
+        if slack == 0 || len > slack.saturating_mul(3) {
+            return;
+        }
+        let Ok(_copy) = self.rt.budget.reserve(len) else {
+            return;
+        };
+        let mut tight = Vec::new();
+        if tight.try_reserve_exact(len).is_ok() {
+            tight.extend_from_slice(&self.bytes);
+            self.bytes = tight;
+        }
+    }
     pub fn append(&mut self, bytes: &[u8]) -> Result<()> {
         self.check()?;
         let Some(required) = self.bytes.len().checked_add(bytes.len()) else {
@@ -146,6 +164,7 @@ impl Analyzer {
                 let result = f(uri, text, c, &mut out);
                 out.check()?;
                 result?;
+                out.compact();
                 Ok(out.bytes)
             }
         }

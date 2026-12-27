@@ -1,8 +1,10 @@
 //! In-process, file-local analysis for a single trusted workspace grant.
+#[cfg(windows)]
+use crate::digest::digest as source_digest;
 #[cfg(all(windows, feature = "sqlite"))]
 pub use crate::index::store::CacheStats;
 #[cfg(all(windows, feature = "sqlite"))]
-use crate::index::store::{Store, digest as source_digest};
+use crate::index::store::Store;
 use crate::{Budget, Cancellation, Change, Error, HostServices, Lease, MemoryHost, Result};
 use std::{
     collections::BTreeMap,
@@ -45,6 +47,7 @@ impl Facts {
 }
 #[derive(Default)]
 struct Slot {
+    manifest: Option<Box<([u8; 32], Lease)>>,
     identity: Arc<()>,
     used: u64,
     owner: Option<std::thread::ThreadId>,
@@ -100,15 +103,21 @@ impl State {
         }
     }
     fn evict_one(&mut self) -> bool {
-        let Some(victim) = self
+        let Some((key, victim)) = self
             .slots
-            .values_mut()
-            .filter(|s| s.facts.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
-            .min_by_key(|s| s.used)
+            .iter_mut()
+            .filter(|(_, s)| s.facts.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
+            .min_by_key(|(_, s)| s.used)
         else {
             return false;
         };
-        victim.facts = None;
+        if victim.manifest.is_some() {
+            // No resident View can refer to this slot. Release the key too.
+            let key = key.clone();
+            self.slots.remove(&key);
+        } else {
+            victim.facts = None;
+        }
         true
     }
 
@@ -369,6 +378,12 @@ impl Runtime {
                 removed.truncate(explicit);
                 outcome
             });
+            if changes
+                .iter()
+                .any(|change| matches!(change, Change::Rescan { .. }))
+            {
+                state.slots.retain(|_, slot| slot.manifest.is_none());
+            }
             for uri in removed {
                 state.forget(uri, None);
             }
@@ -878,8 +893,14 @@ impl BoundFiles {
     }
 
     // Never hold the runtime lock across a host callback or provider extraction.
-    // A transient read neither admits source text nor retains a slot per URI.
-    fn transient(&self, id: &Analysis, uri: &str, c: &Cancellation) -> Result<AnalyzedSnapshot> {
+    // Never admit source text. Only joint reads can retain evictable facts.
+    fn transient(
+        &self,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+        _retain: bool,
+    ) -> Result<AnalyzedSnapshot> {
         let rt = &self.session.rt;
         let (analyzer, mut lease) = {
             let mut state = rt.state.lock().unwrap();
@@ -896,10 +917,47 @@ impl BoundFiles {
         let text = self.files.read(uri)?;
         self.check(&self.session.id)?;
         let source_lease = self.reserve(text.len())?;
+        let snapshot = crate::Snapshot {
+            text,
+            version: 1,
+            revision: self.revision,
+        };
+        let text = &snapshot.text;
+        #[cfg(windows)]
+        let source = source_digest(text.as_bytes())?;
+        #[cfg(windows)]
+        let admission = if _retain {
+            let mut state = rt.state.lock().unwrap();
+            self.validate(&state, c)?;
+            #[cfg(feature = "sqlite")]
+            let memory = state.store.is_none() && state.disabled.is_none();
+            #[cfg(not(feature = "sqlite"))]
+            let memory = true;
+            if memory {
+                let key = (id.provider.clone(), uri.to_owned(), None);
+                state.clock += 1;
+                let now = state.clock;
+                if let Some(slot) = state.slots.get_mut(&key)
+                    && let Some(entry) = &slot.manifest
+                    && entry.0 == source
+                    && let Some(facts) = &slot.facts
+                {
+                    slot.used = now;
+                    return Ok(AnalyzedSnapshot {
+                        snapshot,
+                        _source: Some(source_lease),
+                        facts: facts.clone(),
+                    });
+                }
+                Some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut fingerprint = DefaultHasher::new();
         text.hash(&mut fingerprint);
-        #[cfg(all(windows, feature = "sqlite"))]
-        let source = source_digest(text.as_bytes())?;
         let cached: Option<Vec<u8>> = {
             #[cfg(all(windows, feature = "sqlite"))]
             {
@@ -918,7 +976,7 @@ impl BoundFiles {
         let data = match cached {
             Some(data) => data,
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyzer.run(rt, uri, &text, c, &mut lease)
+                analyzer.run(rt, uri, text, c, &mut lease)
             }))
             .map_err(|_| Error::Unavailable)??,
         };
@@ -941,18 +999,37 @@ impl BoundFiles {
                 store.record(e);
             }
         }
+        let facts = Arc::new(Facts {
+            fingerprint: fingerprint.finish(),
+            data,
+            _lease: lease,
+        });
+        #[cfg(windows)]
+        if let Some(key) = admission {
+            let mut state = rt.state.lock().unwrap();
+            self.validate(&state, c)?;
+            // Admission is optional. Never evict or fail a complete answer for metadata.
+            let bytes = std::mem::size_of::<(Key, Slot, [u8; 32], Lease)>()
+                + key.0.capacity()
+                + key.1.capacity();
+            if let Ok(metadata) = rt.budget.reserve(bytes) {
+                state.clock += 1;
+                let used = state.clock;
+                state.slots.insert(
+                    key,
+                    Slot {
+                        manifest: Some(Box::new((source, metadata))),
+                        used,
+                        facts: Some(facts.clone()),
+                        ..Slot::default()
+                    },
+                );
+            }
+        }
         Ok(AnalyzedSnapshot {
-            snapshot: crate::Snapshot {
-                text,
-                version: 1,
-                revision: self.revision,
-            },
+            snapshot,
             _source: Some(source_lease),
-            facts: Arc::new(Facts {
-                fingerprint: fingerprint.finish(),
-                data,
-                _lease: lease,
-            }),
+            facts,
         })
     }
     fn check(&self, id: &str) -> Result<()> {
@@ -969,23 +1046,13 @@ impl BoundFiles {
         }
         Ok(())
     }
-}
-impl HostServices for BoundFiles {
-    fn file_facts(
+    fn analyzed(
         &self,
         session: &str,
         id: &Analysis,
         uri: &str,
         c: &Cancellation,
-    ) -> Result<Arc<Facts>> {
-        Ok(self.read_with_facts(session, id, uri, c)?.facts)
-    }
-    fn read_with_facts(
-        &self,
-        session: &str,
-        id: &Analysis,
-        uri: &str,
-        c: &Cancellation,
+        retain: bool,
     ) -> Result<AnalyzedSnapshot> {
         self.check(session)?;
         if c.cancelled() {
@@ -997,7 +1064,7 @@ impl HostServices for BoundFiles {
                 facts: self.session.facts(&view, c)?,
                 _source: None,
             },
-            Err(Error::Missing) => self.transient(id, uri, c)?,
+            Err(Error::Missing) => self.transient(id, uri, c, retain)?,
             Err(e) => return Err(e),
         };
         self.check(session)?;
@@ -1005,6 +1072,26 @@ impl HostServices for BoundFiles {
             return Err(Error::Cancelled);
         }
         Ok(facts)
+    }
+}
+impl HostServices for BoundFiles {
+    fn file_facts(
+        &self,
+        session: &str,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<Arc<Facts>> {
+        Ok(self.analyzed(session, id, uri, c, false)?.facts)
+    }
+    fn read_with_facts(
+        &self,
+        session: &str,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<AnalyzedSnapshot> {
+        self.analyzed(session, id, uri, c, true)
     }
     fn has_manifest(&self) -> bool {
         true

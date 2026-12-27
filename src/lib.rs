@@ -541,6 +541,8 @@ impl Route {
 }
 #[cfg(feature = "cli")]
 pub mod cli;
+#[cfg(windows)]
+mod digest;
 pub mod editor;
 pub mod hosted;
 #[cfg(feature = "sqlite")]

@@ -923,10 +923,19 @@ impl BoundFiles {
             revision: self.revision,
         };
         let text = &snapshot.text;
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "sqlite"))]
         let source = source_digest(text.as_bytes())?;
+        #[cfg(all(windows, feature = "sqlite"))]
+        let reusable = _retain.then_some(source);
+        // With no persistence, lack of a digest must only skip the optimization.
+        #[cfg(all(windows, not(feature = "sqlite")))]
+        let reusable = if _retain {
+            source_digest(text.as_bytes()).ok()
+        } else {
+            None
+        };
         #[cfg(windows)]
-        let admission = if _retain {
+        let admission = if let Some(source) = reusable {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
             #[cfg(feature = "sqlite")]
@@ -949,7 +958,7 @@ impl BoundFiles {
                         facts: facts.clone(),
                     });
                 }
-                Some(key)
+                Some((key, source))
             } else {
                 None
             }
@@ -1005,7 +1014,7 @@ impl BoundFiles {
             _lease: lease,
         });
         #[cfg(windows)]
-        if let Some(key) = admission {
+        if let Some((key, source)) = admission {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
             // Admission is optional. Never evict or fail a complete answer for metadata.

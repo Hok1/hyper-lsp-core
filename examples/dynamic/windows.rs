@@ -169,6 +169,29 @@ fn actual_notification_loss_and_authorized_reads() {
     assert_eq!(stale, vec![(A.into(), false)]);
     assert_eq!(scan(&h, &id, &c).unwrap(), stale);
     assert_eq!((files.reads.load(SeqCst), count.load(SeqCst)), (2, 1));
+    // Negative control: a live directory is *not* immutable. Delivery cannot inspect
+    // absent targets, even after a full enumeration immediately before finishing.
+    let late = root.join("Late.java");
+    let unsafe_page = delivery(&h, &id, &c, rev, true, || {
+        fs::write(&late, "class Fresh {}").unwrap()
+    });
+    assert!(unsafe_page.complete && unsafe_page.items.is_empty());
+    fs::remove_file(&late).unwrap();
+    let guarded = delivery(&h, &id, &c, rev, false, || {
+        fs::write(&late, "class Fresh {}").unwrap()
+    });
+    assert_eq!(guarded.status, Status::Partial);
+    assert!(!guarded.complete && guarded.reason.is_some());
+    let retry = delivery(&h, &id, &c, rev, false, || {});
+    assert_eq!(retry.items.len(), 1);
+    assert!(retry.items[0].uri.ends_with("Late.java"));
+    fs::remove_file(&late).unwrap();
+    println!(
+        "CHANGE unsafe_empty_complete={} live={:?} retry={} ",
+        unsafe_page.complete,
+        guarded.status,
+        retry.items.len()
+    );
     let old = fs::metadata(&a).unwrap();
     let original = identity(&a);
     let overflow = notify(&root, &format!("{}.java", "B".repeat(75)));
@@ -195,17 +218,91 @@ fn actual_notification_loss_and_authorized_reads() {
     );
     assert_eq!(current.iter().filter(|x| x.1).count(), 2);
     assert_ne!(current, stale);
-    assert_eq!(count.load(SeqCst), 3);
+    assert_eq!(count.load(SeqCst), 4);
     // Same path, new file identity. Sharing permits rename and save throughout.
     fs::rename(&a, root.join("old.bak")).unwrap();
     fs::write(&a, "class Older {}").unwrap();
     assert_ne!(identity(&a), original);
     assert_eq!(scan(&h, &id, &c).unwrap().iter().filter(|x| x.1).count(), 1);
+    let cancel = Cancellation::default();
+    let cancelled = delivery(&h, &id, &cancel, rev, false, || cancel.cancel());
+    assert_eq!(cancelled.status, Status::Cancelled);
+    let edited = delivery(&h, &id, &c, rev, false, || {
+        rt.apply(&[Change::Edit {
+            session: "s".into(),
+            document: Document {
+                uri: A.into(),
+                version: 2,
+            },
+            text: "class Fresh {}".into(),
+        }])
+        .unwrap();
+    });
+    assert_eq!(edited.status, Status::Stale);
+    let live = s.handle_with_files(files.clone());
+    let private = delivery(&live, &id, &c, live.revision(), false, || {});
+    assert_eq!(private.items.len(), 2);
+    let closed = delivery(&live, &id, &c, live.revision(), false, || {
+        rt.apply(&[Change::Close {
+            session: "s".into(),
+            uri: A.into(),
+        }])
+        .unwrap();
+        rt.apply(&[Change::Edit {
+            session: "s".into(),
+            document: Document {
+                uri: A.into(),
+                version: 2,
+            },
+            text: "class Older {}".into(),
+        }])
+        .unwrap();
+    });
+    assert_eq!(closed.status, Status::Stale);
+    let reopened = s.handle_with_files(files.clone());
+    assert_eq!(
+        delivery(&reopened, &id, &c, reopened.revision(), false, || {})
+            .items
+            .len(),
+        1
+    );
+    let switched = delivery(&reopened, &id, &c, reopened.revision(), false, || {
+        files.grant.store(2, SeqCst)
+    });
+    assert_eq!(switched.status, Status::Stale);
+    for p in [&edited, &closed, &cancelled, &switched] {
+        assert!(p.items.is_empty() && !p.complete && p.next_cursor.is_none())
+    }
     let n = files.reads.load(SeqCst);
-    files.grant.store(2, SeqCst);
-    assert!(h.read_with_facts("s", &id, A, &c).is_err());
+    assert!(reopened.read_with_facts("s", &id, A, &c).is_err());
     assert_eq!(files.reads.load(SeqCst), n);
+    println!(
+        "CHANGE edited={:?} reopened={:?} switched={:?} cancelled={:?} refused_before_read=true",
+        edited.status, closed.status, switched.status, cancelled.status
+    );
+    drop((reopened, live));
     drop((h, s, rt));
     assert_eq!(budget.in_use(), 0);
     fs::remove_dir_all(root).unwrap();
+}
+fn delivery(
+    h: &Handle,
+    id: &Analysis,
+    c: &Cancellation,
+    rev: u64,
+    immutable: bool,
+    after_scan: impl FnOnce(),
+) -> Page {
+    let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"tree/grant","revision":rev,"sessionId":"s","operation":"workspaceSymbol","requestId":"s1","query":"Fresh"})).unwrap();
+    let gate = Delivery::begin(h, &q, c);
+    let matches = scan(h, id, c).unwrap();
+    let items=matches.into_iter().filter(|row|row.1).map(|(uri,_)|serde_json::from_value(serde_json::json!({"uri":uri,"name":"Fresh","kind":"class","providerId":"names","confidence":"exact","range":{"start":{"line":0,"character":6},"end":{"line":0,"character":11}}})).unwrap()).collect();
+    after_scan();
+    let mut page = q.page(Status::Ok, items);
+    if !immutable {
+        page.status = Status::Partial;
+        page.complete = false;
+        page.reason = Some("No immutable inventory proof for external changes".into());
+    }
+    gate.finish(page)
 }

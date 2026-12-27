@@ -269,3 +269,43 @@ fn final_editor_read_discards_the_page_on_cancel_revoke_or_missing_source() {
         assert!(!page.complete && page.items.is_empty());
     }
 }
+
+#[test]
+fn editor_rejects_a_format_selection_inside_a_surrogate_pair() {
+    let (_, h) = conformance::fixture_host();
+    let doc = Document {
+        uri: "file:///fixture/Caller.java".into(),
+        version: 2,
+    };
+    h.apply(&[Change::Edit {
+        session: "S1".into(),
+        document: doc.clone(),
+        text: "😀run".into(),
+    }])
+    .unwrap();
+    let ed = Editor::new(&h, "S1", &|| 0, Some(&Fake));
+    let run = |character| {
+        let selection = Range {
+            start: Position { line: 0, character },
+            end: Position {
+                line: 0,
+                character: 5,
+            },
+        };
+        let ticket = ed.query(
+            "format",
+            Some(doc.clone()),
+            Action::Format {
+                selection: Some(selection),
+                newline: "\n".into(),
+                style: "default".into(),
+            },
+            1,
+        );
+        ed.run(ticket, &Cancellation::default())
+    };
+    assert_eq!(run(2).status, Status::Partial);
+    let bad = run(1);
+    assert_eq!(bad.status, Status::Error);
+    assert!(!bad.complete && bad.items.is_empty() && bad.next.is_none());
+}

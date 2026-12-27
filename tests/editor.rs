@@ -200,3 +200,72 @@ fn formatting_cannot_publish_after_same_version_source_replacement() {
     assert_eq!(page.status, Status::Stale);
     assert!(!page.complete && page.items.is_empty() && page.next.is_none());
 }
+
+#[test]
+fn final_editor_read_discards_the_page_on_cancel_revoke_or_missing_source() {
+    use shared::{Runtime, WorkspaceFiles};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Files {
+        rt: Runtime,
+        token: Cancellation,
+        reads: AtomicUsize,
+        event: &'static str,
+    }
+    impl WorkspaceFiles for Files {
+        fn visit(&self, _: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            visit("file:///fixture/Caller.java")
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                match self.event {
+                    "cancel" => self.token.cancel(),
+                    "revoke" => self.rt.try_revoke()?,
+                    "missing" => return Err(Error::Missing),
+                    _ => {}
+                }
+            }
+            Ok("😀run".into())
+        }
+    }
+    for (event, expected) in [
+        ("unchanged", Status::Partial),
+        ("cancel", Status::Cancelled),
+        ("revoke", Status::Stale),
+        ("missing", Status::Stale),
+    ] {
+        let rt = Runtime::new("fixture", "file:///fixture/", Arc::new(Budget::new(4096))).unwrap();
+        let session = rt.session("S1").unwrap();
+        let c = Cancellation::default();
+        let files = Arc::new(Files {
+            rt,
+            token: c.clone(),
+            reads: 0.into(),
+            event,
+        });
+        let h = session.handle_with_files(files.clone());
+        let ed = Editor::new(&h, "S1", &|| 0, Some(&Fake));
+        let doc = Document {
+            uri: "file:///fixture/Caller.java".into(),
+            version: 1,
+        };
+        let ticket = ed.query(
+            "format",
+            Some(doc),
+            Action::Format {
+                selection: None,
+                newline: "\n".into(),
+                style: "default".into(),
+            },
+            1,
+        );
+        let page = ed.run(ticket, &c);
+        assert_eq!(files.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(page.status, expected);
+        assert_eq!(page.next.is_some(), event == "unchanged");
+        assert!(!page.complete && page.items.is_empty());
+    }
+}

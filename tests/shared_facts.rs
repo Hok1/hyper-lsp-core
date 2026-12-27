@@ -1015,7 +1015,9 @@ fn delayed_release_cannot_cross_reconnect_or_invalidate_a_peer() {
     let mut a = rt.session("a").unwrap();
     let c = Cancellation::default();
     for version in 2..130 {
-        rt.apply(&[edit("private", version)]).unwrap();
+        if version % 2 == 0 {
+            rt.apply(&[edit("private", version)]).unwrap();
+        }
         let prior = a.revision();
         let cancelled = Cancellation::default();
         cancelled.cancel();

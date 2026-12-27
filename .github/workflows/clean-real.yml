@@ -47,7 +47,7 @@ jobs:
           patch('Cargo.toml',f'git = "https://github.com/Hok1/hyper-lsp-core", rev = "{rev}"','path = "../.."')
           patch('Cargo.lock',f'source = "git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}"\n','')
           patch('measure.rs','["keep","overlap","gap","fresh"]','["replace"]')
-          patch('measure.rs','rt.apply(&[Change::Close{session:id.into(),uri:uri.clone()}]).unwrap();','s=s.replace_clean(s.revision(),&c).unwrap();')
+          patch('measure.rs','let old=query();\n rt.apply(&[Change::Close{session:id.into(),uri:uri.clone()}]).unwrap();','let old=query();\n s=s.replace_clean(s.revision(),&c).unwrap();')
           patch('measure.rs','if phase=="dot" && mode!="keep"','if phase=="dot" && mode!="replace"')
           patch('measure.rs','if name=="project" && mode=="keep"','if name=="project" && mode=="replace"')
           patch('measure.rs','let ms=t.elapsed()', 'if phase=="def"{assert_eq!(rust.parses()-parses,0);}let ms=t.elapsed()')

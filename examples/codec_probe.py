@@ -17,7 +17,7 @@ if len(sys.argv)>1:
     sys.exit()
 
 p=Path('core/Cargo.toml')
-p.write_text(p.read_text().replace('[dependencies]', '[dependencies]\nflate2="=1.1.11"'))
+p.write_text(p.read_text().replace('[dependencies]', '[dependencies]\nminiz_oxide="=0.9.1"'))
 p=Path('core/src/index/store.rs')
 s=p.read_text()
 def swap(x,y):
@@ -30,18 +30,12 @@ swap('SELECT payload,checksum', 'SELECT payload,checksum,raw_len')
 swap('AND length(payload)<=?6','AND raw_len BETWEEN 0 AND ?6')
 swap('r.get::<_, Vec<u8>>(1)?)),','r.get::<_, Vec<u8>>(1)?,r.get::<_,usize>(2)?)),')
 swap('Some((payload, checksum))','Some((compressed, checksum, raw_len))')
-swap('if self.checksum(id, uri, source, &payload)?', '''use std::io::Read;
-        let mut payload=vec![0u8;raw_len];
-        let mut reader=flate2::read::ZlibDecoder::new(compressed.as_slice());
-        reader.read_exact(&mut payload).map_err(|_| Error::Invalid)?;
-        if reader.read(&mut [0u8]).map_err(|_| Error::Invalid)? != 0 {return Err(Error::Invalid);}
+swap('if self.checksum(id, uri, source, &payload)?', '''let payload=miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed,raw_len).map_err(|_| Error::Invalid)?;
+        if payload.len()!=raw_len {return Err(Error::Invalid);}
         if self.checksum(id, uri, source, &payload)?''')
 swap('source,payload,checksum)', 'source,payload,checksum,raw_len)')
 swap('VALUES(?1,?2,?3,?4,?5,?6,?7)', 'VALUES(?1,?2,?3,?4,?5,?6,?7,?8)')
-swap('insert.execute(params![','''use std::io::Write;
-                let mut enc=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::new(6));
-                enc.write_all(data).map_err(|_| Error::Invalid)?;
-                let blob=enc.finish().map_err(|_| Error::Invalid)?;
+swap('insert.execute(params![','''let blob=miniz_oxide::deflate::compress_to_vec_zlib(data,6);
                 if cancel.cancelled(){return Err(Error::Cancelled);}
                 insert.execute(params![''')
 swap('data,\n                    checksum.as_slice()', 'blob,\n                    checksum.as_slice(),data.len()')

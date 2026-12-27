@@ -55,9 +55,9 @@ jobs:
           $test=Get-Content tests/mixed.rs -Raw
           $test=$test.Replace('let page = collect(p, h, &r, &c);','let page = collect(p, h, &r, &c); println!("POST tag={tag} held={} peak={} denials={}",budget.in_use(),budget.peak(),budget.denials());')
           Set-Content tests/mixed.rs $test -Encoding utf8NoBOM
-          foreach($rev in @('raw','rowid-deflate6')){
+          foreach($rev in @('rowid-deflate6','raw')){
             Write-Output "VARIANT $rev"
-            if($rev -ne 'raw'){
+            if($rev -eq 'raw'){ git -C core restore -- Cargo.toml src/index/store.rs } else {
               python -I core/examples/codec_probe.py
               if ($LASTEXITCODE){exit 1}
             }

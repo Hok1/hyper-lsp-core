@@ -13,6 +13,7 @@ struct Files {
     root: PathBuf,
     previous: Mutex<Option<Weak<str>>>,
     reads: AtomicUsize,
+    expired: std::sync::atomic::AtomicBool,
 }
 impl Files {
     fn empty(&self) {
@@ -27,6 +28,9 @@ impl Files {
     }
 }
 impl WorkspaceFiles for Files {
+    fn current(&self) -> bool {
+        !self.expired.load(Ordering::Acquire)
+    }
     fn visit(&self, _: &Cancellation, _: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
         Err(Error::Unavailable)
     }
@@ -55,7 +59,7 @@ fn group(
     if !(2..=32).contains(&uris.len()) {
         return Err(Error::Invalid);
     }
-    h.check("a")?;
+    h.check(&h.session.id)?;
     let rt = &h.session.rt;
     let _scratch = h.reserve(
         uris.len() * (size_of::<Arc<Facts>>() + size_of::<(usize, [u8; 32])>())
@@ -65,7 +69,7 @@ fn group(
     let mut rows = Vec::with_capacity(uris.len());
     let mut pending = Vec::with_capacity(uris.len());
     for (i, uri) in uris.iter().enumerate() {
-        h.check("a")?;
+        h.check(&h.session.id)?;
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -83,7 +87,7 @@ fn group(
             pending.push((i, hash));
         }
     }
-    h.check("a")?;
+    h.check(&h.session.id)?;
     let mut state = rt.state.lock().unwrap();
     h.validate(&state, c)?;
     let store = state.store.as_mut().ok_or(Error::Unavailable)?;
@@ -96,7 +100,7 @@ fn group(
         )?;
     }
     drop(state);
-    h.check("a")?;
+    h.check(&h.session.id)?;
     if c.cancelled() {
         return Err(Error::Cancelled);
     }
@@ -129,6 +133,7 @@ fn compare() {
                     root: root.clone(),
                     previous: Mutex::new(None),
                     reads: 0.into(),
+                    expired: false.into(),
                 });
                 let calls = Arc::new(AtomicUsize::new(0));
                 let count = calls.clone();
@@ -180,6 +185,110 @@ fn compare() {
                 assert_eq!(n, expected.div_ceil(width));
             }
         }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "isolated release probe"]
+fn failure_before_publication() {
+    let root = std::env::temp_dir().join(format!("transient-failure-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for path in ["000", "001"] {
+        fs::write(root.join(path), b"source").unwrap();
+    }
+    let uris = [format!("{ROOT}000"), format!("{ROOT}001")];
+    for (event, err) in [
+        ("cancel", Error::Cancelled),
+        ("revoke", Error::Denied),
+        ("expire", Error::Stale),
+        ("invalidate", Error::Stale),
+        ("overlay", Error::Stale),
+        ("draft", Error::Conflict),
+        ("budget", Error::BudgetExceeded),
+        ("disk", Error::BudgetExceeded),
+    ] {
+        let dir = root.join(event);
+        let budget = Arc::new(Budget::new(1_000_000));
+        let rt = Runtime::open_cached("tree/grant", ROOT, budget.clone(), &dir, 524288).unwrap();
+        let files = Arc::new(Files {
+            root: root.clone(),
+            previous: Mutex::new(None),
+            reads: 0.into(),
+            expired: false.into(),
+        });
+        let id = Analysis {
+            provider: "opaque".into(),
+            config: "fixed".into(),
+            version: 1,
+        };
+        let session = rt.session("writer").unwrap();
+        let weak = Arc::downgrade(&session);
+        let manifest = files.clone();
+        let key = id.clone();
+        let edit = Change::Edit {
+            session: "writer".into(),
+            document: crate::Document {
+                uri: uris[0].clone(),
+                version: 2,
+            },
+            text: "private".into(),
+        };
+        if event == "draft" {
+            rt.apply(std::slice::from_ref(&edit)).unwrap();
+        }
+        rt.install_elastic(id.clone(), move |uri, _, c, out| {
+            if uri.ends_with("001") {
+                let session = weak.upgrade().unwrap();
+                match event {
+                    "cancel" => c.cancel(),
+                    "revoke" => session.rt.try_revoke()?,
+                    "expire" => manifest.expired.store(true, Ordering::Release),
+                    "invalidate" => session.rt.invalidate(&key, &["file:///probe/000"])?,
+                    "overlay" => {
+                        session.rt.apply(std::slice::from_ref(&edit))?;
+                    }
+                    "budget" => out.reserve_output(1_000_000)?,
+                    "disk" => {
+                        out.reserve_output(210000)?;
+                        for _ in 0..210 {
+                            out.append(&[7; 1000])?;
+                        }
+                    }
+                    _ => panic!("unexpected draft read"),
+                }
+            }
+            out.append(b"facts")
+        })
+        .unwrap();
+        let h = BoundFiles {
+            revision: session.revision(),
+            session,
+            files: files.clone(),
+        };
+        WRITES.set((0, 0, 0));
+        assert_eq!(
+            group(&h, &id, &uris, &Cancellation::default()).err(),
+            Some(err),
+            "{event}"
+        );
+        assert_eq!(WRITES.get().0, 0);
+        files.empty();
+        drop((h, rt));
+        assert_eq!(budget.in_use(), 0);
+        let db = rusqlite::Connection::open_with_flags(
+            dir.join("index-v1.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM shared_facts_v1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        println!(
+            "fault {event} commits=0 rows={n} peak={} remaining=0",
+            budget.peak()
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }

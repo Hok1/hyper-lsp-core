@@ -587,3 +587,6 @@ fn scale() {
     drop(files);
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[path = "probes/names.rs"]
+mod probe;

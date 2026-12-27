@@ -766,6 +766,9 @@ impl Session {
         }
         self.rt.host.release(Some(&self.id));
         state.sessions.remove(&self.id);
+        // A replacement session must not inherit the detached session's
+        // numeric revision. Keep active peers and their views current.
+        state.revision += 1;
         let last = state.sessions.is_empty();
         state
             .slots

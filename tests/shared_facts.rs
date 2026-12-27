@@ -990,3 +990,52 @@ fn elastic_stream_uses_exact_growth_when_spare_capacity_would_exhaust_budget() {
     drop(s);
     assert_eq!(budget.in_use(), 0);
 }
+
+#[test]
+fn delayed_release_cannot_cross_reconnect_or_invalidate_a_peer() {
+    let budget = Arc::new(Budget::new(4096));
+    let rt = runtime(budget.clone());
+    let other = Runtime::new("W2/tree/grant", "file:///other/", budget.clone()).unwrap();
+    let busy = other.session("busy").unwrap();
+    let peer = rt.session("b").unwrap();
+    let p = key("reader");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    rt.install(p.clone(), 512, move |_, text, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(text.as_bytes().to_vec())
+    })
+    .unwrap();
+    let view = peer.view(&p, FILE).unwrap();
+    let held = busy.reserve(4096).unwrap();
+    assert_eq!(read(&peer, &view), Err(Error::BudgetExceeded));
+    drop(held);
+    assert_eq!(read(&peer, &view).unwrap(), b"base");
+    let peer_revision = peer.revision();
+    let mut a = rt.session("a").unwrap();
+    let c = Cancellation::default();
+    for version in 2..130 {
+        if version % 2 == 0 {
+            rt.apply(&[edit("private", version)]).unwrap();
+        }
+        let prior = a.revision();
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert_eq!(
+            rt.release_saved(&a, prior, &[FILE], &cancelled),
+            Err(Error::Cancelled)
+        );
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| read(&peer, &view));
+            a.release(Some("a"));
+            a = rt.session("a").unwrap();
+            assert_eq!(rt.release_saved(&a, prior, &[FILE], &c), Err(Error::Stale));
+            assert_eq!(reader.join().unwrap().unwrap(), b"base");
+        });
+        assert_eq!(peer.revision(), peer_revision);
+        assert_eq!(read(&a, &a.view(&p, FILE).unwrap()).unwrap(), b"base");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.release_saved(&a, a.revision(), &[FILE], &c), Ok(4));
+    assert_eq!(budget.in_use(), 0);
+}

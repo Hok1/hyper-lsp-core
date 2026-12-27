@@ -162,6 +162,71 @@ pub struct Delivery<'a> {
     c: &'a Cancellation,
     original: Option<Result<Snapshot>>,
 }
+
+// Positions are sorted only for validation. Scan each line once without
+// changing result order or retaining a document across target reads.
+fn valid_endpoints(text: &str, points: &mut [Position]) -> bool {
+    points.sort_unstable();
+    let mut lines = text.split('\n');
+    let mut next_line = 0;
+    for row in points.chunk_by(|a, b| a.line == b.line) {
+        let line = row[0].line as usize;
+        let Some(text) = lines.nth(line - next_line) else {
+            return false;
+        };
+        next_line = line + 1;
+        let mut chars = text.trim_end_matches('\r').chars();
+        let mut column = 0;
+        for point in row {
+            while column < point.character as usize {
+                let Some(ch) = chars.next() else { return false };
+                column += ch.len_utf16();
+            }
+            if column != point.character as usize {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_reference_page(
+    h: &Handle,
+    r: &Request,
+    c: &Cancellation,
+    items: &[Item],
+) -> std::result::Result<(), Status> {
+    let mut targets = std::collections::BTreeMap::new();
+    for item in items {
+        targets
+            .entry(item.uri.as_str())
+            .or_insert_with(Vec::new)
+            .extend([item.range.start, item.range.end]);
+    }
+    for (uri, mut points) in targets {
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
+        let read = h.read(&r.session_id, uri);
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
+        let target = read.map_err(|_| {
+            if h.matches_revision(r.revision) {
+                Status::Error
+            } else {
+                Status::Stale
+            }
+        })?;
+        if target.revision != r.revision {
+            return Err(Status::Stale);
+        }
+        if !valid_endpoints(&target.text, &mut points) {
+            return Err(Status::Error);
+        }
+    }
+    Ok(())
+}
 impl<'a> Delivery<'a> {
     pub fn begin(h: &'a Handle, r: &'a Request, c: &'a Cancellation) -> Self {
         Self {
@@ -198,20 +263,30 @@ impl<'a> Delivery<'a> {
         {
             return reject(Status::Error);
         }
-        let allow_dependency = matches!(
-            r.operation,
-            Operation::Definition | Operation::Implementation | Operation::TypeDefinition
-        );
-        for item in &page.items {
-            if item.range.start > item.range.end {
-                return reject(Status::Error);
+        if page
+            .items
+            .iter()
+            .any(|item| item.range.start > item.range.end)
+        {
+            return reject(Status::Error);
+        }
+        if r.operation == Operation::References && h.has_manifest() {
+            if let Err(status) = check_reference_page(h, r, c, &page.items) {
+                return reject(status);
             }
-            match h.read(&r.session_id, &item.uri) {
-                Ok(target) if target.revision != r.revision => return reject(Status::Stale),
-                Ok(_) => {}
-                Err(Error::Denied | Error::Missing)
-                    if allow_dependency && h.read_dependency(&item.uri).is_ok() => {}
-                Err(_) => return reject(Status::Error),
+        } else {
+            let allow_dependency = matches!(
+                r.operation,
+                Operation::Definition | Operation::Implementation | Operation::TypeDefinition
+            );
+            for item in &page.items {
+                match h.read(&r.session_id, &item.uri) {
+                    Ok(target) if target.revision != r.revision => return reject(Status::Stale),
+                    Ok(_) => {}
+                    Err(Error::Denied | Error::Missing)
+                        if allow_dependency && h.read_dependency(&item.uri).is_ok() => {}
+                    Err(_) => return reject(Status::Error),
+                }
             }
         }
         if c.cancelled() {
@@ -232,6 +307,12 @@ impl<'a> Delivery<'a> {
                 || now.revision != r.revision
                 || before.text != now.text
             {
+                return reject(Status::Stale);
+            }
+            if c.cancelled() {
+                return reject(Status::Cancelled);
+            }
+            if !h.matches_revision(r.revision) {
                 return reject(Status::Stale);
             }
         }

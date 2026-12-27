@@ -348,3 +348,29 @@ fn ungrouped_navigation_rejects_a_split_surrogate_in_any_target() {
         }
     }
 }
+
+#[test]
+fn definition_checks_the_granted_dependency_text_and_rejects_missing_paths() {
+    let (_, _, r) = setup(Operation::Definition);
+    let host = MemoryHost::new(
+        "file:///fixture/",
+        4096,
+        r.revision,
+        [(SOURCE.into(), "run".into())].into(),
+    )
+    .with_dependencies([(EXTERNAL.into(), "😀run".into())].into());
+    let h = Handle {
+        workspace: r.workspace_id.clone(),
+        host: Arc::new(host),
+    };
+    let c = Cancellation::default();
+    let run = |items| Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
+    let mut rows = items(0, 1);
+    rows[0].uri = EXTERNAL.into();
+    assert_eq!(run(rows.clone()).items, rows);
+    rows[0].range.end.character = 6;
+    assert_eq!(run(rows.clone()).status, Status::Error);
+    rows[0].range.end.character = 5;
+    rows[0].uri = "file:///dependency/missing".into();
+    assert_eq!(run(rows).status, Status::Error);
+}

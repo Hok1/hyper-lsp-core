@@ -146,3 +146,94 @@ fn references_read_each_manifest_target_once_per_page() {
     std::fs::remove_dir_all(&files.dir).unwrap();
     assert_eq!(counts, [10006, 102]);
 }
+
+struct TargetFiles<F>(F);
+const SOURCE: &str = "file:///fixture/Caller.java";
+impl<F: Fn(&str) + Send + Sync> WorkspaceFiles for TargetFiles<F> {
+    fn visit(&self, _: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        visit(A)?;
+        visit(B)?;
+        visit(SOURCE)
+    }
+    fn read(&self, uri: &str) -> Result<Arc<str>> {
+        (self.0)(uri);
+        match uri {
+            A | B => Ok("😀run\r\n😀run".into()),
+            SOURCE => Ok("run".into()),
+            _ => Err(Error::Denied),
+        }
+    }
+}
+
+#[test]
+fn cancellation_in_final_source_confirmation_wins() {
+    let (rt, session, mut r) = setup();
+    rt.apply(&[Change::Deleted { uri: SOURCE.into() }]).unwrap();
+    r.revision = session.revision();
+    let c = Cancellation::default();
+    let token = c.clone();
+    let reads = AtomicUsize::new(0);
+    let h = session.handle_with_files(Arc::new(TargetFiles(move |uri: &str| {
+        if uri == SOURCE && reads.fetch_add(1, Ordering::Relaxed) == 1 {
+            token.cancel();
+        }
+    })));
+    let page = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 4)));
+    assert_eq!(page.status, Status::Cancelled);
+    assert!(page.items.is_empty() && !page.complete);
+}
+
+#[test]
+fn repeated_target_keeps_every_utf16_endpoint_and_path_check() {
+    let (_, session, r) = setup();
+    let h = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
+    let c = Cancellation::default();
+    let run = |items| Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
+    let mut valid = items(0, 4);
+    valid.reverse();
+    assert_eq!(run(valid.clone()).items, valid);
+    for (line, character) in [(0, 1), (0, 6), (2, 0)] {
+        let mut invalid = valid.clone();
+        invalid[3].range.end = Position { line, character };
+        invalid[3].range.start.character = 0;
+        let page = run(invalid);
+        assert_eq!(page.status, Status::Error);
+        assert!(page.items.is_empty() && !page.complete);
+    }
+    for uri in ["file:///outside/A.java", "file:///fixture/unknown"] {
+        let mut invalid = valid.clone();
+        invalid[3].uri = uri.into();
+        assert_eq!(run(invalid).status, Status::Error);
+    }
+}
+
+#[test]
+fn cancel_revoke_or_edit_during_manifest_reads_discards_the_whole_page() {
+    for (action, expected) in [
+        ("cancel", Status::Cancelled),
+        ("revoke", Status::Stale),
+        ("edit", Status::Stale),
+    ] {
+        let (rt, session, r) = setup();
+        let c = Cancellation::default();
+        let token = c.clone();
+        let h = session.handle_with_files(Arc::new(TargetFiles(move |uri: &str| {
+            if uri == B {
+                match action {
+                    "cancel" => token.cancel(),
+                    "revoke" => rt.try_revoke().unwrap(),
+                    _ => {
+                        rt.apply(&[Change::Saved {
+                            uri: A.into(),
+                            text: "changed".into(),
+                        }])
+                        .unwrap();
+                    }
+                }
+            }
+        })));
+        let page = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 4)));
+        assert_eq!(page.status, expected);
+        assert!(page.items.is_empty() && !page.complete && page.next_cursor.is_none());
+    }
+}

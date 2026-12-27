@@ -7,6 +7,8 @@ use std::{
     fs::{File, OpenOptions},
     path::Path,
 };
+#[cfg(test)]
+mod interruption;
 
 const PAGE_CACHE_KIB: usize = 256;
 const CONNECTION_BYTES: usize = 512 * 1024;
@@ -396,6 +398,8 @@ impl Store {
                     data,
                     checksum.as_slice()
                 ])?;
+                #[cfg(test)]
+                interruption::after_insert();
             }
         }
         if cancel.cancelled() {

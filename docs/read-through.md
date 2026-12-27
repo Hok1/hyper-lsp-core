@@ -19,7 +19,7 @@ Only use results after successful traversal and a final revision and cancellatio
 
 - Bound resident and draft reads use Session::facts. Draft slots are isolated by session and never persisted. For a released file, the host must recheck authorization, membership and actual contents on every WorkspaceFiles::read. Keep current() valid for the snapshot. Serialize scope changes, file events and revocation through Runtime. Rebind after changes. A host that silently reuses a stale inventory cannot establish complete results.
 - The same SQLite store validates workspace, worktree grant, provider, configuration, analyzer version, URI, source digest and checksum. A miss runs the registered extractor outside the workspace lock. Runtime::invalidate still requires the language to identify affected consumers. Delete, rename and authoritative rescan invalidate the binding even for released inputs. A stale, cancelled or revoked extraction cannot publish at the final check.
-- A returned Arc pins its result lease. Drop it after consumption. Nonresident calls reserve the analyzer allowance before invoking the host and account for text after read returns. The host is responsible for allocation during read. There is no permanent per-file resident slot. Without SQLite or on concurrent misses, extraction may repeat. Cache writes follow ordinary facts semantics, including valid live answers on persistence failure. Use cache_stats and facts_batch for durable rebuild accounting. Do not treat a live answer as proof of persistence.
+- A returned Arc pins its result lease. Drop it after consumption. Nonresident calls reserve the analyzer allowance before invoking the host and account for text after read returns. The host is responsible for allocation during read. There is no permanent per-file resident slot. Concurrent misses may repeat extraction. Cache writes follow ordinary facts semantics, including valid live answers on persistence failure. Use cache_stats and facts_batch for durable rebuild accounting. Do not treat a live answer as proof of persistence.
 - Keep bulk indexing on facts_batch and release_saved. Use file_facts for query-time reuse. A cold scan through file_facts can incur one FULL transaction per miss.
 
 Run cargo test --offline --locked -j1 --test manifest and cargo test --offline --locked -j1 --all-features --test persisted_facts nonresident.
@@ -43,3 +43,13 @@ For Rust navigation pass the pair from the deferred source reader into the leaf 
 
 Windows regression: cargo test --offline --locked --all-features -j1 --test persisted_facts counted_authorized_reads -- --nocapture. The synthetic 183-file fixture counts host callbacks over a real SQLite restart. Its in-memory file service does not measure filesystem or language costs.
 
+
+## Windows memory-only joint reads
+
+With Runtime::new, use read_with_facts for a nonresident manifest input when both text and facts are needed. Each call still obtains authorized bytes from WorkspaceFiles::read. Core compares SHA-256 of those bytes under the current grant, URI and installed analysis identity. Two sessions can share verified base facts. Drafts continue through the owning session. Rebind after changes and explicitly invalidate dependent consumers. Do not use this path for a different target or projection.
+
+Core retains only leased opaque facts and charged slot metadata in the existing eviction pool. The source lease ends with the returned snapshot. Admission is optional, and pressure may require another extraction. Release returned values promptly. The last session detaching removes the workspace's cache references. Caller-held facts remain charged until dropped. Budget counters cover explicit reservations, excluding allocator and map overhead. These are not process memory figures.
+
+The facts-only file_facts call keeps its nonresident one-shot lifetime. SQLite and its persistence semantics are unchanged. No new API, feature or schema is required.
+
+Run cargo test --locked --offline -j1 --test manifest joint_ -- --nocapture on Windows. Repeat with --all-features before --test. The 222-file two-pass fixture uses synthetic data and does not measure a language provider.

@@ -299,7 +299,7 @@ fn manifest_read_cannot_deliver_after_revocation_during_validation() {
 
 #[cfg(windows)]
 #[test]
-fn joint_memory_reads_reuse_only_unpinned_budgeted_facts() {
+fn joint_memory_reads_reuse_facts_and_evict_only_unpinned_entries() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let budget = Arc::new(Budget::new(4096));
     let rt = Runtime::new("tree", "file:///w/", budget.clone()).unwrap();
@@ -340,4 +340,154 @@ fn joint_memory_reads_reuse_only_unpinned_budgeted_facts() {
     drop(h);
     drop(s);
     assert_eq!(budget.in_use(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn joint_hits_reauthorize_compare_content_and_fence_drafts() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Source {
+        reads: AtomicUsize,
+        action: AtomicUsize,
+        cancel: Cancellation,
+        rt: Runtime,
+    }
+    impl WorkspaceFiles for Source {
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            Files.visit(c, f)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, Relaxed);
+            match self.action.load(Relaxed) {
+                0 => return Files.read(uri),
+                1 => return Err(Error::Denied),
+                2 => self.cancel.cancel(),
+                3 => self.rt.revoke(),
+                _ => {}
+            }
+            Ok("next".into())
+        }
+    }
+    let budget = Arc::new(Budget::new(65536));
+    let rt = Runtime::new("tree", "file:///w/", budget.clone()).unwrap();
+    let files = Arc::new(Source {
+        reads: 0.into(),
+        action: 0.into(),
+        cancel: Cancellation::default(),
+        rt: rt.clone(),
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let id = Analysis {
+        provider: "demo".into(),
+        version: 1,
+        config: "a".into(),
+    };
+    rt.install(id.clone(), 512, move |_, text, _| {
+        count.fetch_add(1, Relaxed);
+        Ok(text.as_bytes().to_vec())
+    })
+    .unwrap();
+    let a = rt.session("a").unwrap();
+    let b = rt.session("b").unwrap();
+    let uri = "file:///w/00000";
+    let c = Cancellation::default();
+    let read = |h: &Handle, session: &str| {
+        let pair = h.read_with_facts(session, &id, uri, &c)?;
+        assert_eq!(pair.snapshot.text.as_bytes(), pair.facts.as_slice());
+        Ok::<_, Error>(pair.snapshot.text.to_string())
+    };
+    let first = a.handle_with_files(files.clone());
+    let peer = b.handle_with_files(files.clone());
+    assert_eq!(read(&first, "a").unwrap(), "base");
+    assert_eq!(read(&peer, "b").unwrap(), "base");
+    assert_eq!(calls.load(Relaxed), 1);
+    files.action.store(1, Relaxed);
+    assert_eq!(read(&first, "a"), Err(Error::Denied));
+    files.action.store(4, Relaxed);
+    assert_eq!(read(&first, "a").unwrap(), "next");
+    assert_eq!(files.reads.load(Relaxed), 4);
+    assert_eq!(calls.load(Relaxed), 2);
+    let edit = |text: &str| Change::Edit {
+        session: "a".into(),
+        document: Document {
+            uri: uri.into(),
+            version: 2,
+        },
+        text: text.into(),
+    };
+    rt.apply(&[edit("private")]).unwrap();
+    let draft = a.handle_with_files(files.clone());
+    assert_eq!(read(&draft, "a").unwrap(), "private");
+    assert_eq!(read(&peer, "b").unwrap(), "next");
+    rt.apply(&[Change::Close {
+        session: "a".into(),
+        uri: uri.into(),
+    }])
+    .unwrap();
+    rt.apply(&[edit("other")]).unwrap();
+    assert_eq!(read(&draft, "a"), Err(Error::Stale));
+    assert_eq!(
+        read(&a.handle_with_files(files.clone()), "a").unwrap(),
+        "other"
+    );
+    assert_eq!(read(&peer, "b").unwrap(), "next");
+    assert_eq!(calls.load(Relaxed), 4);
+    rt.invalidate(&id, &[uri]).unwrap();
+    assert_eq!(read(&peer, "b"), Err(Error::Stale));
+    let live = b.handle_with_files(files.clone());
+    assert_eq!(read(&live, "b").unwrap(), "next");
+    assert_eq!(calls.load(Relaxed), 5);
+    files.action.store(2, Relaxed);
+    assert!(matches!(
+        live.read_with_facts("b", &id, uri, &files.cancel),
+        Err(Error::Cancelled)
+    ));
+    files.action.store(3, Relaxed);
+    assert!(matches!(
+        read(&live, "b"),
+        Err(Error::Stale | Error::Denied)
+    ));
+    assert_eq!(calls.load(Relaxed), 5);
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn joint_memory_scan_returns_every_row_even_when_admission_cannot_fit() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    for (bytes, expected) in [(1_000_000, 222), (260, 444)] {
+        let budget = Arc::new(Budget::new(bytes));
+        let rt = Runtime::new("tree", "file:///w/", budget.clone()).unwrap();
+        let id = Analysis {
+            provider: "demo".into(),
+            version: 1,
+            config: "a".into(),
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        rt.install(id.clone(), 256, move |uri, _, _| {
+            calls.fetch_add(1, Relaxed);
+            Ok(uri.repeat(10).into_bytes())
+        })
+        .unwrap();
+        let s = rt.session("s").unwrap();
+        let c = Cancellation::default();
+        for _ in 0..2 {
+            let h = s.handle_with_files(Arc::new(Files));
+            for i in 0..222 {
+                let uri = format!("file:///w/{i:05}");
+                let pair = h.read_with_facts("s", &id, &uri, &c).unwrap();
+                assert_eq!(pair.facts.as_slice(), uri.repeat(10).as_bytes());
+            }
+        }
+        assert_eq!(count.load(Relaxed), expected);
+        println!(
+            "manifest joint budget={bytes} calls={expected} peak={} retained={}",
+            budget.peak(),
+            budget.in_use()
+        );
+        drop(s);
+        assert_eq!(budget.in_use(), 0);
+    }
 }

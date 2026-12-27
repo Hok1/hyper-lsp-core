@@ -935,7 +935,7 @@ impl BoundFiles {
             let memory = true;
             if memory {
                 let key = (id.provider.clone(), uri.to_owned(), None);
-                state.clock += 1;
+                state.clock = state.clock.wrapping_add(1);
                 let now = state.clock;
                 if let Some(slot) = state.slots.get_mut(&key)
                     && let Some(entry) = &slot.manifest
@@ -1012,8 +1012,10 @@ impl BoundFiles {
             let bytes = std::mem::size_of::<(Key, Slot, [u8; 32], Lease)>()
                 + key.0.capacity()
                 + key.1.capacity();
-            if let Ok(metadata) = rt.budget.reserve(bytes) {
-                state.clock += 1;
+            if bytes <= rt.budget.capacity() - rt.budget.in_use()
+                && let Ok(metadata) = rt.budget.reserve(bytes)
+            {
+                state.clock = state.clock.wrapping_add(1);
                 let used = state.clock;
                 state.slots.insert(
                     key,

@@ -2,6 +2,12 @@
 
 Hyper LSP 的共享 Rust 库。MIT，0.1.4 [发布与校验](docs/release.md)。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询，CLI 使用同一组虚拟文件。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
 
+## 会话失效与版本锁定
+
+共享会话解绑、撤权或绑定清单过期时，句柄可返回 `u64::MAX`。该值表示没有有效快照。即使刚创建的请求也带此值，H1 交付和 `editor.v1` 仍返回 `Stale`，协商后的 `hyper/routes` 返回 `-32801`。请丢弃旧页和游标，在重新获授权后用新句柄发起查询。同名会话不能恢复旧句柄。自定义宿主请勿把该值用作有效版本。
+
+Java、Web、Rust 与宿主应在集成时统一锁定同一个 Core Git 提交，并在最终依赖树核对来源。此修复无需修改 H1 字段、Provider 签名、语言事实版本或清空缓存。Windows x64 可用 `cargo test --offline --locked --all-features -j1 --test editor --test h1 --test process retired_` 复测三个入口。
+
 ## 本地运行
 
 使用 Rust stable（本次验证为 1.97.1）。首次构建需准备 Cargo.lock 指定的依赖，完整功能和测试还需 C 工具链。已有缓存可跳过 fetch。

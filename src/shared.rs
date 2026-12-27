@@ -475,6 +475,9 @@ impl Runtime {
         if id.is_empty() || state.sessions.contains_key(id) {
             return Err(Error::Conflict);
         }
+        Ok(self.attach(&mut state, id))
+    }
+    fn attach(&self, state: &mut State, id: &str) -> Arc<Session> {
         let token = Arc::new(());
         let revision = state.revision;
         state.sessions.insert(
@@ -485,11 +488,11 @@ impl Runtime {
                 revision,
             },
         );
-        Ok(Arc::new(Session {
+        Arc::new(Session {
             rt: self.clone(),
             id: id.into(),
             token,
-        }))
+        })
     }
 }
 impl Session {
@@ -779,16 +782,48 @@ impl Session {
 }
 
 impl Session {
+    /// Replace this attachment with a clean one under the same ID and grant.
+    /// The trusted host must fence old input events, reauthorize the workspace
+    /// and reconcile saved files before querying. Never transfer across grants.
+    /// Old views, handles and revisions expire. A true last detach still evicts.
+    pub fn replace_clean(
+        &self,
+        expected_revision: u64,
+        cancel: &Cancellation,
+    ) -> Result<Arc<Session>> {
+        let mut state = self.rt.state.lock().unwrap();
+        if cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if !self.active(&state) {
+            return Err(Error::Denied);
+        }
+        if state.sessions[&self.id].revision != expected_revision {
+            return Err(Error::Stale);
+        }
+        self.retire(&mut state);
+        let next = self.rt.attach(&mut state, &self.id);
+        state
+            .slots
+            .retain(|(_, _, s), _| s.as_ref() != Some(&self.id));
+        self.rt.ready.notify_all();
+        Ok(next)
+    }
+
+    fn retire(&self, state: &mut State) {
+        self.rt.host.release(Some(&self.id));
+        state.sessions.remove(&self.id);
+        state.revision += 1;
+    }
+
     fn detach(&self) {
         let mut state = self.rt.state.lock().unwrap();
         if !self.active(&state) {
             return;
         }
-        self.rt.host.release(Some(&self.id));
-        state.sessions.remove(&self.id);
         // A replacement session must not inherit the detached session's
         // numeric revision. Keep active peers and their views current.
-        state.revision += 1;
+        self.retire(&mut state);
         let last = state.sessions.is_empty();
         state
             .slots

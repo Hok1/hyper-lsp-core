@@ -49,7 +49,58 @@ fn group(
     uris: &[String],
     c: &Cancellation,
 ) -> Result<Vec<Arc<Facts>>> {
-    uris.iter().map(|u| h.file_facts("a", id, u, c)).collect()
+    if uris.len() == 1 {
+        return Ok(vec![h.file_facts("a", id, &uris[0], c)?]);
+    }
+    if !(2..=32).contains(&uris.len()) {
+        return Err(Error::Invalid);
+    }
+    h.check("a")?;
+    let rt = &h.session.rt;
+    let _scratch = h.reserve(
+        uris.len() * (size_of::<Arc<Facts>>() + size_of::<(usize, [u8; 32])>())
+            + uris.len().next_power_of_two().max(4)
+                * size_of::<(&Analysis, &str, &[u8; 32], &[u8], [u8; 32])>(),
+    )?;
+    let mut rows = Vec::with_capacity(uris.len());
+    let mut pending = Vec::with_capacity(uris.len());
+    for (i, uri) in uris.iter().enumerate() {
+        h.check("a")?;
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if uris[..i].contains(uri) {
+            return Err(Error::Invalid);
+        }
+        match h.session.view(id, uri) {
+            Err(Error::Missing) => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(Error::Conflict),
+        }
+        let mut digest = None;
+        rows.push(h.transient(id, uri, c, Some(&mut digest))?.facts);
+        if let Some(hash) = digest {
+            pending.push((i, hash));
+        }
+    }
+    h.check("a")?;
+    let mut state = rt.state.lock().unwrap();
+    h.validate(&state, c)?;
+    let store = state.store.as_mut().ok_or(Error::Unavailable)?;
+    if !pending.is_empty() {
+        store.save_rows(
+            pending
+                .iter()
+                .map(|(i, hash)| (id, uris[*i].as_str(), hash, rows[*i].as_slice())),
+            c,
+        )?;
+    }
+    drop(state);
+    h.check("a")?;
+    if c.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(rows)
 }
 
 #[test]

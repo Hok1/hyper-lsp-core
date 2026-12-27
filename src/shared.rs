@@ -881,7 +881,13 @@ impl BoundFiles {
 
     // Never hold the runtime lock across a host callback or provider extraction.
     // A transient read neither admits source text nor retains a slot per URI.
-    fn transient(&self, id: &Analysis, uri: &str, c: &Cancellation) -> Result<AnalyzedSnapshot> {
+    fn transient(
+        &self,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+        #[cfg(all(test, windows, feature = "sqlite"))] stage: Option<&mut Option<[u8; 32]>>,
+    ) -> Result<AnalyzedSnapshot> {
         let rt = &self.session.rt;
         let (analyzer, mut lease) = {
             let mut state = rt.state.lock().unwrap();
@@ -930,6 +936,13 @@ impl BoundFiles {
                 .ok_or(Error::BudgetExceeded)?,
         )?;
         self.check(&self.session.id)?;
+        #[cfg(all(test, windows, feature = "sqlite"))]
+        let missed = if let Some(stage) = stage {
+            *stage = missed.then_some(source);
+            false
+        } else {
+            missed
+        };
         #[cfg(all(windows, feature = "sqlite"))]
         if missed {
             let mut state = rt.state.lock().unwrap();
@@ -999,7 +1012,13 @@ impl HostServices for BoundFiles {
                 facts: self.session.facts(&view, c)?,
                 _source: None,
             },
-            Err(Error::Missing) => self.transient(id, uri, c)?,
+            Err(Error::Missing) => self.transient(
+                id,
+                uri,
+                c,
+                #[cfg(all(test, windows, feature = "sqlite"))]
+                None,
+            )?,
             Err(e) => return Err(e),
         };
         self.check(session)?;

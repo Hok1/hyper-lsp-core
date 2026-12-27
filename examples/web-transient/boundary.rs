@@ -146,6 +146,7 @@ fn guard_order_and_windows_conflicts() {
         }
         let path = files.dir.join("a");
         let mut existing = None;
+        let injection = Arc::new(std::sync::OnceLock::<Instant>::new());
         match mode {
             1 | 2 => {
                 let _exclusive = files.gate.write().unwrap();
@@ -160,6 +161,7 @@ fn guard_order_and_windows_conflicts() {
             6..=9 => {
                 let other = files.clone();
                 let stop = c.clone();
+                let stamp = injection.clone();
                 AFTER_INSERT.set(Some(Box::new(move||{
                     std::thread::spawn(move||{
                         let t=Instant::now();
@@ -168,7 +170,7 @@ fn guard_order_and_windows_conflicts() {
                         assert!(OpenOptions::new().write(true).open(other.dir.join("a")).is_err());
                         assert!(fs::rename(other.dir.join("a"),other.dir.join("moved")).is_err());
                         assert!(fs::rename(&other.dir,other.dir.with_extension("moved")).is_err());
-                        if mode==9 {stop.cancel();}
+                        stamp.set(Instant::now()).unwrap(); if mode==9 {stop.cancel();}
                         println!("GUARD injected={mode} try_write_us={ui} write_blocked=true rename_blocked=true");
                     }).join().unwrap();
                 })));
@@ -176,6 +178,11 @@ fn guard_order_and_windows_conflicts() {
             _ => {}
         }
         let outcome = batch.finish();
+        if let Some(at) = injection.get() {
+            let elapsed = at.elapsed().as_micros();
+            assert!(files.gate.try_write().is_ok());
+            println!("GUARD injected={mode} to_finish_us={elapsed}");
+        }
         drop(existing);
         let writes = rt.cache_stats().unwrap().writes;
         println!("GUARD mode={mode} finish={outcome:?} writes={writes}");

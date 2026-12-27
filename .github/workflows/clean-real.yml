@@ -36,7 +36,7 @@ jobs:
           paths=sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and (p.suffix=='.rs' or p.name=='Cargo.toml'))
           assert len(paths)==245
           Path('snapshot.txt').write_text('\n'.join(paths),encoding='utf8')
-          for name in ('src','tests'): shutil.copytree('../provider/'+name,name)
+          for name in ('src','tests','fixtures'): shutil.copytree('../provider/'+name,name)
           for name in ('Cargo.toml','Cargo.lock','profile_owner.py','measure.rs'): shutil.copyfile('../provider/'+name,name)
           def patch(file,a,b):
               p=Path(file)

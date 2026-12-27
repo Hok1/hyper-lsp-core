@@ -1,0 +1,72 @@
+name: Public Hadoop joint read AB
+on:
+  push:
+    branches: [bench/hadoop-hot-ab]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: 744927590afc8801fd43bfab9d65433dd304cf27
+          persist-credentials: false
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          repository: apache/hadoop
+          ref: 4d7825309348956336b8f06a08322b78422849b1
+          path: target/real/hadoop
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            **/*.java
+            **/*.xml
+            **/application*.properties
+            **/application*.yml
+            **/application*.yaml
+      - run: python -I scripts/scale_sources.py hadoop
+      - run: Copy-Item scripts/mixed.inc tests/mixed.rs
+      - name: Sequential public-provider workload
+        shell: pwsh
+        run: |
+          ./scripts/memory.ps1
+          $ErrorActionPreference='Stop'
+          $pin='6b9d646ab812585ccf73ab273484b62bfbf13b39'
+          $old='2e88061b19c1fad6585d2cd3a5ea0c49914c9f97'
+          $test=Get-Content tests/mixed.rs -Raw
+          $test=$test.Replace('let page = collect(p, h, &r, &c);','let page = collect(p, h, &r, &c); println!("POST tag={tag} held={} peak={} denials={}",budget.in_use(),budget.peak(),budget.denials());')
+          Set-Content tests/mixed.rs $test -Encoding utf8NoBOM
+          foreach($rev in @($pin,$old)){
+            Write-Output "VARIANT $rev"
+            foreach($file in @('Cargo.toml','Cargo.lock')){
+              $txt=(Get-Content $file -Raw).Replace($pin,$rev)
+              Set-Content $file $txt -Encoding utf8NoBOM -NoNewline
+            }
+            cargo fetch --locked
+            if ($LASTEXITCODE){exit 1}
+          $events=cargo test --release --locked --offline -j1 --features persistent --test mixed --no-run --message-format=json
+          if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
+          $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'mixed'}).executable
+          $failures=0
+          foreach ($side in 'hadoop') {
+            $env:CASE=$side
+            $p=Start-Process -FilePath $exe -ArgumentList 'scale','--exact','--nocapture' -PassThru -NoNewWindow
+            $ws=0L
+            $private=0L
+            $cpu=0
+            while(!$p.HasExited){
+              $p.Refresh()
+              $ws=[Math]::Max($ws,$p.PeakWorkingSet64)
+              $private=[Math]::Max($private,[JavaMemory]::PrivateWorkingSet($p.Handle))
+              $cpu=[Math]::Max([double]$cpu,[double]$p.TotalProcessorTime.TotalMilliseconds)
+              Start-Sleep -Milliseconds 15
+            }
+            $p.WaitForExit()
+            Write-Output "MIX $side ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
+            if ($p.ExitCode){$failures++}
+          }
+          if ($failures){throw 'measurement incomplete'}
+          }

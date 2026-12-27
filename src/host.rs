@@ -214,6 +214,13 @@ pub struct Handle {
     pub workspace: String,
     pub host: Arc<dyn HostServices>,
 }
+impl Handle {
+    pub(crate) fn matches_revision(&self, expected: u64) -> bool {
+        // Detached sessions and expired manifest bindings report MAX.
+        // A request created after expiry can carry that same sentinel.
+        expected != u64::MAX && self.revision() == expected
+    }
+}
 impl std::ops::Deref for Handle {
     type Target = dyn HostServices;
     fn deref(&self) -> &Self::Target {

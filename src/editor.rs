@@ -263,7 +263,7 @@ impl<'a> Editor<'a> {
             return Err(Status::Cancelled);
         }
         if !Arc::ptr_eq(binding, &self.binding)
-            || q.revision != self.h.revision()
+            || !self.h.matches_revision(q.revision)
             || q.generation != (self.generation)()
             || *caps != self.capabilities()
         {

@@ -205,7 +205,7 @@ impl<'a> Batch<'a> {
                 .map(|p| (&self.id, p.uri.as_str(), &p.source, p.facts.as_slice()));
             if let Err(e) = store.save_rows(rows, self.c) {
                 if e != Error::Cancelled {
-                    store.record(e);
+                    store.record(e.clone());
                 }
                 return Err(e);
             }

@@ -54,3 +54,19 @@ jobs:
           name: shared-residency-windows
           path: shared-residency.jsonl
           if-no-files-found: error
+      - if: matrix.flags == '--all-features'
+        shell: pwsh
+        run: |
+          ./examples/private.ps1 -Implementation legacy > implementation.jsonl
+          ./examples/private.ps1 -Implementation manifest >> implementation.jsonl
+          Get-Content implementation.jsonl | ForEach-Object {
+            $row = $_ | ConvertFrom-Json
+            $result = $row.results -match 'operation=Implementation'
+            "round=$($row.round) peakPrivateBytes=$($row.peakPrivateBytes) samples=$($row.samplesMsBytes.Count) $result"
+          }
+      - if: matrix.flags == '--all-features'
+        uses: actions/upload-artifact@v4
+        with:
+          name: implementation-windows
+          path: implementation.jsonl
+          if-no-files-found: error

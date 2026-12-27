@@ -190,7 +190,7 @@ fn valid_endpoints(text: &str, points: &mut [Position]) -> bool {
     true
 }
 
-fn check_reference_page(
+fn check_manifest_targets(
     h: &Handle,
     r: &Request,
     c: &Cancellation,
@@ -203,26 +203,45 @@ fn check_reference_page(
             .or_insert_with(Vec::new)
             .extend([item.range.start, item.range.end]);
     }
-    for (uri, mut points) in targets {
+    for item in items {
         if c.cancelled() {
             return Err(Status::Cancelled);
         }
+        let uri = item.uri.as_str();
+        let Some(points) = targets.get_mut(uri) else {
+            continue;
+        };
         let read = h.read(&r.session_id, uri);
         if c.cancelled() {
             return Err(Status::Cancelled);
         }
-        let target = read.map_err(|_| {
-            if h.matches_revision(r.revision) {
-                Status::Error
-            } else {
-                Status::Stale
+        match read {
+            Ok(target) => {
+                if target.revision != r.revision {
+                    return Err(Status::Stale);
+                }
+                if !valid_endpoints(&target.text, points) {
+                    return Err(Status::Error);
+                }
+                targets.remove(uri);
             }
-        })?;
-        if target.revision != r.revision {
-            return Err(Status::Stale);
-        }
-        if !valid_endpoints(&target.text, &mut points) {
-            return Err(Status::Error);
+            Err(Error::Denied | Error::Missing) if r.operation == Operation::Implementation => {
+                // External grants do not share the manifest's lifetime. Leave
+                // this URI pending so each occurrence must reauthorize.
+                if !h.matches_revision(r.revision) {
+                    return Err(Status::Stale);
+                }
+                let dependency = h.read_dependency(uri);
+                if c.cancelled() {
+                    return Err(Status::Cancelled);
+                }
+                let text = dependency.map_err(|_| Status::Error)?;
+                if !valid_endpoints(&text, &mut [item.range.start, item.range.end]) {
+                    return Err(Status::Error);
+                }
+            }
+            Err(_) if !h.matches_revision(r.revision) => return Err(Status::Stale),
+            Err(_) => return Err(Status::Error),
         }
     }
     Ok(())
@@ -270,8 +289,12 @@ impl<'a> Delivery<'a> {
         {
             return reject(Status::Error);
         }
-        if r.operation == Operation::References && h.has_manifest() {
-            if let Err(status) = check_reference_page(h, r, c, &page.items) {
+        if matches!(
+            r.operation,
+            Operation::References | Operation::Implementation
+        ) && h.has_manifest()
+        {
+            if let Err(status) = check_manifest_targets(h, r, c, &page.items) {
                 return reject(status);
             }
         } else {

@@ -1,0 +1,52 @@
+name: Disposable capacity evidence
+on:
+  push:
+    branches: [bench/core-capacity]
+permissions:
+  contents: read
+jobs:
+  capacity:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: c703bc2cd40e66a88714e319397f6ebc0bd894c3
+          path: target/provider
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: apache/hadoop
+          ref: 4d7825309348956336b8f06a08322b78422849b1
+          path: target/probe/target/real/hadoop
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            **/*.java
+            **/*.xml
+            **/application*.properties
+            **/application*.yml
+            **/application*.yaml
+      - name: Run frozen public provider against authorized data only
+        working-directory: target/probe
+        shell: pwsh
+        run: |
+          Copy-Item ../provider/Cargo.toml,../provider/Cargo.lock,../../examples/capacity/capacity.py .
+          Copy-Item ../provider/src . -Recurse
+          New-Item -ItemType Directory tests
+          Copy-Item ../../examples/capacity/measure.rs tests/capacity.rs
+          if (!(Select-String -Quiet -Path Cargo.lock -Pattern '#3876c56f11deab65f8e7d95dd2940c8040a31fe2')) {throw 'Unexpected SDK'}
+          python -I ../provider/scripts/scale_sources.py hadoop | Select-String '^STATS|^TAIL'
+          if ($LASTEXITCODE) {throw 'Inventory failed'}
+          cargo fetch --locked
+          if ($LASTEXITCODE) {throw 'Locked SDK unavailable'}
+          cargo test --release --locked --offline -j1 --features persistent --test capacity -- --exact capacity --nocapture | Tee-Object -FilePath target/capacity.log
+          if ($LASTEXITCODE -or !(Select-String -Path target/capacity.log -Quiet -Pattern '^test result: ok\. 1 passed;')) {throw 'Capacity evidence incomplete'}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capacity-aggregates
+          path: target/probe/target/capacity.log

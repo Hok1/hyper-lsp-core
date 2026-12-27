@@ -1691,3 +1691,52 @@ fn mixed_live_leases_cancel_and_revoke() {
         );
     }
 }
+
+#[test]
+fn completed_streams_leave_room_for_later_batch_members() {
+    let dir = CacheDir::new();
+    let id = key("stream");
+    let cancel = Cancellation::default();
+    let inputs = [X, Y, "file:///fixture/z"];
+    for warm in [false, true] {
+        let budget = Arc::new(Budget::new(1_550_000));
+        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+        rt.install_elastic(id.clone(), move |uri, _, _, out| {
+            assert!(!warm, "expected durable reuse");
+            if uri == inputs[2] {
+                let _scratch = out.scratch(350_000)?;
+                out.reserve_output(200_001)?;
+            }
+            for _ in 0..20 {
+                out.append(&[42; 10_000])?;
+            }
+            out.append(&[7])
+        })
+        .unwrap();
+        rt.apply(&inputs.map(|uri| save(uri, "stream"))).unwrap();
+        let s = rt.session("batch").unwrap();
+        let views = inputs.map(|uri| s.view(&id, uri).unwrap());
+        let rows = s.facts_batch(&views, &cancel).unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            let bytes = row.as_slice();
+            assert_eq!(bytes.len(), 200_001);
+            assert!(bytes[..200_000].iter().all(|&b| b == 42));
+            assert_eq!(bytes[200_000], 7);
+        }
+        let stats = rt.cache_stats().unwrap();
+        assert_eq!(
+            (stats.writes, stats.hits),
+            if warm { (0, 3) } else { (3, 0) }
+        );
+        println!(
+            "stream warm={warm} peak={} held={}",
+            budget.peak(),
+            budget.in_use()
+        );
+        drop(rows);
+        drop(s);
+        drop(rt);
+        assert_eq!(budget.in_use(), 0);
+    }
+}

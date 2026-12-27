@@ -1,0 +1,93 @@
+name: Rust production SQLite ABBA
+on:
+  push:
+    branches: [bench/real-read]
+permissions:
+  contents: read
+jobs:
+  actual:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 2e88061b19c1fad6585d2cd3a5ea0c49914c9f97
+          path: target/base
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-rust-lsp
+          ref: f1625d565e7c91b98c039a7c085431cceda0ab30
+          path: target/provider
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/Awesome-Agent-Workflow
+          ref: bd36090328ecf62f6df3fdef014335bd7d85352d
+          persist-credentials: false
+          path: target/app/public
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /desktop/src-tauri/**/*.rs
+            /desktop/src-tauri/**/Cargo.toml
+      - working-directory: target/app
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil
+          root=Path('public/desktop/src-tauri')
+          paths=sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and (p.suffix=='.rs' or p.name=='Cargo.toml'))
+          assert len(paths)==245
+          Path('snapshot.txt').write_text('\n'.join(paths),encoding='utf8')
+          for name in ('src','tests','fixtures'): shutil.copytree('../provider/'+name,name)
+          for name in ('Cargo.toml','Cargo.lock','profile_owner.py','measure.rs'): shutil.copyfile('../provider/'+name,name)
+          def patch(file,a,b):
+              p=Path(file)
+              s=p.read_text(encoding='utf8')
+              assert s.count(a)==1,a
+              p.write_text(s.replace(a,b),encoding='utf8')
+          rev='2e88061b19c1fad6585d2cd3a5ea0c49914c9f97'
+          patch('Cargo.toml',f'git = "https://github.com/Hok1/hyper-lsp-core", rev = "{rev}"','path = "../.."')
+          patch('Cargo.lock',f'source = "git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}"\n','')
+
+          patch('measure.rs','phase=="equal" || mode=="reopen"','phase=="equal"')
+
+          patch('measure.rs','rt.revoke();let denied','if std::env::var("VARIANT").unwrap()=="final"{rt.revoke();let denied')
+          patch('measure.rs','!denied.complete);','!denied.complete);}')
+          patch('measure.rs','assert_eq!(a.hits-b.hits,223);','assert_eq!(a.hits-b.hits,if std::env::var("VARIANT").unwrap()!="base" && n>0{0}else{223});')
+          patch('measure.rs','println!("fences {mode} ok");','println!("fences {mode} ok");')
+          patch('measure.rs','println!("fences {mode} ok");\n }','println!("fences {mode} ok");\n } drop((s,rust,rt));assert_eq!(budget.in_use(),0);')
+      - working-directory: target/app
+        run: |
+          python -I profile_owner.py
+          if ($LASTEXITCODE){exit 1}
+          cargo fetch --locked
+          if ($LASTEXITCODE){exit 1}
+          (Get-Content ../../examples/private.ps1 -TotalCount 22) | Set-Content ./counter.ps1
+          . ./counter.ps1
+          $manifest=Get-Content Cargo.toml -Raw
+          foreach ($key in 'base','hot') {
+            if ($key -eq 'base') { $manifest.Replace('path = "../.."','path = "../base"') | Set-Content Cargo.toml } else { $manifest | Set-Content Cargo.toml }
+            $events=cargo test -j1 --locked --offline --release --features sqlite --test manifest --no-run --message-format=json
+            if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
+            $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'manifest'}).executable
+            if (!$exe){throw 'missing test executable'}
+            Copy-Item $exe "$key.exe"
+          }
+          foreach ($case in 'seed','base','hot','hot','base','final') {
+            $env:PHASE=if($case -eq 'seed'){'seed'}else{'reopen'}
+            $env:VARIANT=$case
+            $exe=if($case -in 'seed','base'){'.\base.exe'}else{'.\hot.exe'}
+            Write-Output "VARIANT=$case"
+            $proc=Start-Process -FilePath $exe -ArgumentList '--exact','public_snapshot','--nocapture' -PassThru -NoNewWindow
+            $ws=0L
+            while(!$proc.HasExited){
+              $ws=[Math]::Max($ws,[long][HyperPrivate]::Sample($proc.Handle))
+              Start-Sleep -Milliseconds 10
+            }
+            $proc.WaitForExit()
+            Write-Output "WS $case $ws"
+            if ($proc.ExitCode -or !$ws){throw 'invalid sample'}
+          }

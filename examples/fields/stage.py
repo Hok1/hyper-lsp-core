@@ -61,3 +61,36 @@ patch(p,'                assert_eq!(out.next_cursor.is_some(), total > skip + 20
                     }
                 }''')
 patch(p,'            times.sort_unstable();','            if walk {continue;} times.sort_unstable();')
+patch(p,'    let start = Instant::now();','    let start = Instant::now();\n'+(base/'start.inc').read_text())
+patch(p,'''            let blob = h.file_facts("S", j.analysis(), &u, &c).unwrap();
+            nanos += t.elapsed().as_nanos();
+            decode(blob.as_slice())''','''            let snap=h.read("S",&u).unwrap();
+            let _work=h.reserve(4_000_000+snap.text.len()).unwrap();
+            let clock=Instant::now();
+            let tree=parser.parse(&*snap.text,None).unwrap();
+            tree_ns+=clock.elapsed().as_nanos();
+            let clock=Instant::now();
+            let unit=crate::java::from_tree(&tree,&snap.text);
+            unit_ns+=clock.elapsed().as_nanos();
+            direct_parses+=1;
+            nanos+=t.elapsed().as_nanos();
+            unit''')
+patch(p,'        rows.insert(u, record(&mut pool, unit, &mut sizes));',(base/'preview.inc').read_text()+'\n        rows.insert(u, record(&mut pool, unit, &mut sizes));')
+patch(p,'    drop(pool);let pool=restored;','    drop(pool);drop(parser);\n'+(base/'oracle.inc').read_text()+'\n    let pool=restored;')
+patch(p,'                    served+=out.items.len();','''                    let identities=out.items.iter().map(|x|(&x.uri,x.range.start.line,x.range.start.character,x.range.end.character)).collect::<Vec<_>>();
+                    assert_eq!(digest(&serde_json::to_vec(&identities).unwrap()).unwrap(),chunks[skip/200]);
+                    if skip==0{
+                        assert_eq!(out.items,delivered.items);
+                        assert_eq!(out.next_cursor,delivered.next_cursor);
+                        assert!(out.complete && out.status==Status::Ok);
+                    }
+                    served+=out.items.len();''')
+patch(p,'    let fresh=s.handle_with_files(files.clone());','''    let fresh=s.handle_with_files(files.clone());
+    let mut retry=first_request.clone();retry.cursor=delivered.next_cursor.clone();
+    retry.revision=fresh.revision();
+    assert!(matches!(SymbolPage::new(&retry,1),Err(Error::Stale)));
+    retry.revision=first_request.revision;
+    assert!(matches!(SymbolPage::new(&retry,2),Err(Error::Stale)));
+    let rejected=Delivery::begin(&h,&first_request,&c).finish(delivered);
+    assert!(rejected.status==Status::Stale && rejected.items.is_empty() && rejected.next_cursor.is_none());
+    println!("DIRECT rejected_old_generation=true rejected_old_revision=true rejected_old_page=true");''')

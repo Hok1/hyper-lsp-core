@@ -33,17 +33,17 @@ impl WorkspaceFiles for Files {
 
 const EXTERNAL: &str = "file:///dependency/External.java";
 // The legacy control hides the binding. The dependency case forwards it.
-struct Adapter(Handle, Option<Arc<AtomicUsize>>);
+type Dependency = Box<dyn Fn() -> Result<Arc<str>> + Send + Sync>;
+struct Adapter(Handle, Option<Dependency>);
 impl HostServices for Adapter {
     fn has_manifest(&self) -> bool {
         self.1.is_some() && self.0.has_manifest()
     }
     fn read_dependency(&self, uri: &str) -> Result<Arc<str>> {
         if uri == EXTERNAL
-            && let Some(reads) = &self.1
-            && reads.fetch_add(1, Ordering::Relaxed) < 2
+            && let Some(read) = &self.1
         {
-            return Ok("😀run\r\n😀run".into());
+            return read();
         }
         Err(Error::Denied)
     }
@@ -288,7 +288,19 @@ fn implementations_preserve_partial_and_reauthorize_every_dependency() {
     let bound = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
     let h = Handle {
         workspace: r.workspace_id.clone(),
-        host: Arc::new(Adapter(bound, Some(reads.clone()))),
+        host: Arc::new(Adapter(
+            bound,
+            Some(Box::new({
+                let reads = reads.clone();
+                move || {
+                    if reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                        Ok("😀run\r\n😀run".into())
+                    } else {
+                        Err(Error::Denied)
+                    }
+                }
+            })),
+        )),
     };
     let c = Cancellation::default();
     let mut mixed = items(0, 4);
@@ -428,5 +440,120 @@ fn legacy_final_source_failure_discards_every_navigation_result() {
             assert_eq!(result.status, expected);
             assert!(!result.complete && result.items.is_empty() && result.next_cursor.is_none());
         }
+    }
+}
+
+// Mirror providers that validate their own page before collect checks it again.
+struct Guarded(Page);
+impl LanguageProvider for Guarded {
+    fn describe(&self) -> Description {
+        unreachable!()
+    }
+    fn attach(&self, _: &str, _: serde_json::Value, _: usize) -> Result<Handle> {
+        unreachable!()
+    }
+    fn query(&self, h: &Handle, r: &Request, c: &Cancellation, send: &mut dyn FnMut(Page)) {
+        send(Delivery::begin(h, r, c).finish(self.0.clone()));
+    }
+}
+
+fn dependency_cases(operation: Operation, manifest: bool, outer: bool) {
+    for (deny, advance, cancel, expected) in [
+        (false, false, false, Status::Ok),
+        (true, false, false, Status::Error),
+        (false, true, false, Status::Stale),
+        (true, true, false, Status::Stale),
+        (true, true, true, Status::Cancelled),
+        (true, false, true, Status::Cancelled),
+    ] {
+        let (rt, session, r) = setup(operation);
+        let base = if manifest {
+            session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})))
+        } else {
+            session.handle()
+        };
+        let c = Cancellation::default();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let read = {
+            let token = c.clone();
+            let reads = reads.clone();
+            move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    if advance {
+                        rt.apply(&[Change::Saved {
+                            uri: SOURCE.into(),
+                            text: "new".into(),
+                        }])
+                        .unwrap();
+                    }
+                    if cancel {
+                        token.cancel();
+                    }
+                    if deny {
+                        return Err(Error::Denied);
+                    }
+                }
+                Ok(Arc::<str>::from("😀run\r\n😀run"))
+            }
+        };
+        let h = Handle {
+            workspace: r.workspace_id.clone(),
+            host: Arc::new(Adapter(base, Some(Box::new(read)))),
+        };
+        assert_eq!(h.has_manifest(), manifest);
+        let mut rows = items(0, 2);
+        for (line, row) in rows.iter_mut().enumerate() {
+            row.uri = EXTERNAL.into();
+            row.range.start.line = line as u32;
+            row.range.end.line = line as u32;
+        }
+        let mut page = r.page(Status::Ok, rows);
+        page.next_cursor = Some("more".into());
+        page.complete = false;
+        let output = if outer {
+            collect(&Guarded(page.clone()), &h, &r, &c)
+        } else {
+            Delivery::begin(&h, &r, &c).finish(page.clone())
+        };
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            if outer && expected == Status::Ok {
+                4
+            } else {
+                2
+            }
+        );
+        assert_eq!(
+            output.status, expected,
+            "{operation:?} deny={deny} advance={advance} cancel={cancel}"
+        );
+        if expected == Status::Ok {
+            assert_eq!(output, page);
+        } else {
+            assert_eq!(output, r.page(expected, vec![]));
+        }
+    }
+}
+
+#[test]
+fn manifest_dependency_revision_after_denial() {
+    dependency_cases(Operation::Implementation, true, false);
+}
+
+#[test]
+fn legacy_dependency_revision_after_denial() {
+    for op in [
+        Operation::Implementation,
+        Operation::Definition,
+        Operation::TypeDefinition,
+    ] {
+        dependency_cases(op, false, false);
+    }
+}
+
+#[test]
+fn collect_rechecks_guarded_dependencies() {
+    for manifest in [true, false] {
+        dependency_cases(Operation::Implementation, manifest, true);
     }
 }

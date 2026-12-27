@@ -362,3 +362,71 @@ fn safety() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+#[test]
+fn definition() {
+    let mut baseline = None;
+    for (trial, widths) in [[0, 8, 32], [32, 0, 8], [8, 32, 0]].into_iter().enumerate() {
+        for width in widths {
+            let path = dir(&format!("def-{trial}-{width}"));
+            for phase in ["memory", "cold", "reopen", "edit"] {
+                let mem = phase == "memory";
+                if mem && width != 0 {
+                    continue;
+                }
+                let files = inputs(false, phase == "edit");
+                let budget = Arc::new(Budget::new(100_000_000));
+                let rt = if mem {
+                    Runtime::new("W", ROOT, budget.clone())
+                } else {
+                    Runtime::open_cached("W", ROOT, budget.clone(), &path, 100_000_000)
+                }
+                .unwrap();
+                let web = WebAnalysis::install(&rt, ROOT, 2_000_000).unwrap();
+                let p = web
+                    .provider_with_files(rt.session("A").unwrap(), files.clone())
+                    .unwrap();
+                let h = p.attach("W", json!({}), 2_000_000).unwrap();
+                WIDTH.set(width);
+                let q:Request=serde_json::from_value(json!({"contract":"H1","workspaceId":"W","sessionId":"A","revision":h.revision(),"requestId":"q","operation":"definition","document":{"uri":format!("{ROOT}src/views/system/user/index.vue"),"version":1},"position":{"line":247,"character":4}})).unwrap();
+                probe::take();
+                probe::MAX_HOLD_US.store(0, Relaxed);
+                let start = Instant::now();
+                let page = collect(&p, &h, &q, &Cancellation::default());
+                let us = start.elapsed().as_micros();
+                let item = page
+                    .direct(&q)
+                    .unwrap_or_else(|| panic!("{:?}", page.status));
+                assert_eq!(item.uri, USER);
+                assert_eq!(
+                    item.range.start,
+                    Position {
+                        line: 4,
+                        character: 16
+                    }
+                );
+                let value = json!(item);
+                assert_eq!(baseline.get_or_insert_with(|| value.clone()), &value);
+                let stats = rt.cache_stats().unwrap_or_default();
+                let metrics = probe::take();
+                let n = match phase {
+                    "reopen" => 0,
+                    "edit" => 1,
+                    _ => 165,
+                };
+                let writes = if mem { 0 } else { n as u64 };
+                println!(
+                    "WEBDEF {}",
+                    json!({"phase":phase,"width":width,"trial":trial,"elapsed_us":us,"commits":metrics[7],"commit_us":metrics[0]/1000,"pin_us":probe::MAX_HOLD_US.load(Relaxed),"parses":web.parses(),"writes":stats.writes,"hits":stats.hits,"peak":budget.peak(),"reads":files.reads.load(Relaxed)})
+                );
+                assert_eq!(web.parses() as usize, n);
+                assert_eq!(stats.writes, writes);
+                assert_eq!(metrics[7], writes.div_ceil(width.max(1) as u64));
+                assert_eq!(stats.last_error, None);
+                p.release(&h, None, "done");
+                drop((p, h, rt, web));
+                assert_eq!(budget.in_use(), 0);
+            }
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+}

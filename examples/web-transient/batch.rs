@@ -97,6 +97,13 @@ impl<'a> Batch<'a> {
         })
     }
     pub fn read(&mut self, uri: &str, snap: &crate::Snapshot) -> Result<Arc<Facts>> {
+        Ok(self.joint(uri, Some(snap))?.facts)
+    }
+    pub fn joint(
+        &mut self,
+        uri: &str,
+        expected: Option<&crate::Snapshot>,
+    ) -> Result<AnalyzedSnapshot> {
         if self.failed {
             return Err(Error::Unavailable);
         }
@@ -107,13 +114,12 @@ impl<'a> Batch<'a> {
         if self.c.cancelled() {
             return Err(Error::Cancelled);
         }
-        if snap.revision != h.revision {
+        if expected.is_some_and(|snap| snap.revision != h.revision) {
             return Err(Error::Stale);
         }
         if let Some(old) = self.rows.iter().find(|p| p.uri == uri) {
             let now = h.read(&session.id, uri)?;
-            if snap.version != now.version
-                || snap.text != now.text
+            if expected.is_some_and(|snap| snap.version != now.version || snap.text != now.text)
                 || source_digest(now.text.as_bytes())? != old.source
             {
                 return Err(Error::Stale);
@@ -122,8 +128,13 @@ impl<'a> Batch<'a> {
             if self.c.cancelled() {
                 return Err(Error::Cancelled);
             }
+            let lease = h.reserve(now.text.len())?;
             self.failed = false;
-            return Ok(old.facts.clone());
+            return Ok(AnalyzedSnapshot {
+                snapshot: now,
+                facts: old.facts.clone(),
+                _source: Some(lease),
+            });
         }
         let mut source = None;
         let pair = match session.view(&self.id, uri) {
@@ -131,11 +142,11 @@ impl<'a> Batch<'a> {
             Ok(_) => h.read_with_facts(&session.id, &self.id, uri, self.c)?,
             Err(e) => return Err(e),
         };
-        if snap.version != pair.snapshot.version || snap.text != pair.snapshot.text {
+        if expected.is_some_and(|snap| {
+            snap.version != pair.snapshot.version || snap.text != pair.snapshot.text
+        }) {
             return Err(Error::Stale);
         }
-        drop(pair.snapshot);
-        drop(pair._source);
         if let Some(source) = source {
             let lease = h.reserve(uri.len())?;
             self.rows.push(Pending {
@@ -153,7 +164,7 @@ impl<'a> Batch<'a> {
             return Err(Error::Cancelled);
         }
         self.failed = false;
-        Ok(pair.facts)
+        Ok(pair)
     }
     fn flush(&mut self) -> Result<()> {
         let h = self.bound;

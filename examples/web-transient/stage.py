@@ -53,6 +53,22 @@ patch(app/'src/provider/shared_web.rs',
     pub(super) fn project(data:&Facts,routes_only:bool)->std::result::Result<crate::File,Status>{
         let _t=hyper_lsp_core::shared::probe::Tick::new(6);'''))
 patch(app/'src/provider.rs',
+ ('let mut declarations = std::collections::BTreeMap::new();','''let mut declarations = std::collections::BTreeMap::new();
+        let width=hyper_lsp_core::shared::probe::WIDTH.get();
+        let mut nav=if width==0 || !manifest || r.operation!=Operation::Definition {None}else{
+            let binding=self.shared.as_ref().ok_or(Status::Error)?;
+            match h.probe(&binding.spec,&r.session_id,r.revision,c,width) {
+                Ok(batch)=>Some(batch),
+                Err(Error::Unavailable)=>None,
+                Err(e)=>return Err(shared_web::Binding::fact_error(e)),
+            }
+        };'''),
+ ('match binding.navigation_input(h, &r.session_id, uri, c) {','''let pair=if let Some(batch)=nav.as_mut(){
+                    Ok(batch.joint(uri,None).map_err(shared_web::Binding::fact_error)?)
+                }else{binding.navigation_input(h,&r.session_id,uri,c)};
+                match pair {'''),
+ ('// A matching dynamic call takes precedence','''if let Some(batch)=nav {batch.finish().map_err(shared_web::Binding::fact_error)?;}
+        // A matching dynamic call takes precedence'''),
  ('let mut visited = false;', '''let mut visited=false;
         let width=hyper_lsp_core::shared::probe::WIDTH.get();
         let mut probe=if width==0 {None}else{

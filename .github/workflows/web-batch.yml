@@ -36,7 +36,7 @@ jobs:
         working-directory: target/app
         run: |
           cargo test --release -j1 --offline --locked --features persistent --test boundary --test measure -- --nocapture --test-threads=1 | Tee-Object -FilePath ../measure.log
-          if ($LASTEXITCODE -or !(Select-String -Path ../measure.log -Quiet -Pattern '^test result: ok\. 3 passed;')) { throw 'Missing or failed tests' }
+          if ($LASTEXITCODE -or !(Select-String -Path ../measure.log -Quiet -Pattern '^test result: ok\. 4 passed;')) { throw 'Missing or failed tests' }
       - uses: actions/upload-artifact@v4
         with:
           name: web-batch-measure

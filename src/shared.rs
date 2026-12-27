@@ -20,6 +20,8 @@ pub struct Analysis {
 }
 #[path = "shared_elastic.rs"]
 mod elastic;
+#[cfg(all(test, windows, feature = "sqlite"))]
+mod nonresident_probe;
 use elastic::Extraction;
 pub use elastic::FactWriter;
 type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;

@@ -9,6 +9,10 @@ use std::{
 };
 #[cfg(test)]
 mod interruption;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRITES: std::cell::Cell<(usize,u128,u128)> = const { std::cell::Cell::new((0,0,0)) };
+}
 
 const PAGE_CACHE_KIB: usize = 256;
 const CONNECTION_BYTES: usize = 512 * 1024;
@@ -383,6 +387,8 @@ impl Store {
         rows: impl IntoIterator<Item = (&'a Analysis, &'a str, &'a [u8; 32], &'a [u8])>,
         cancel: &Cancellation,
     ) -> Result<()> {
+        #[cfg(test)]
+        let start = std::time::Instant::now();
         let mut checked = Vec::new();
         for (id, uri, source, data) in rows {
             if cancel.cancelled() {
@@ -415,7 +421,18 @@ impl Store {
         if cancel.cancelled() {
             return Err(Error::Cancelled);
         }
+        #[cfg(test)]
+        let commit = std::time::Instant::now();
         tx.commit()?;
+        #[cfg(test)]
+        {
+            let (n, total, commits) = WRITES.get();
+            WRITES.set((
+                n + 1,
+                total + start.elapsed().as_micros(),
+                commits + commit.elapsed().as_micros(),
+            ));
+        }
         self.stats.writes += count as u64;
         Ok(())
     }

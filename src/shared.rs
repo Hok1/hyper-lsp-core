@@ -956,7 +956,12 @@ impl BoundFiles {
         if self.session.id != id || self.revision == u64::MAX {
             return Err(Error::Denied);
         }
-        if self.session.revision() != self.revision || !self.files.current() {
+        // The host callback may race a session change or grant revocation.
+        // Check on both sides without holding the runtime lock across it.
+        if self.session.revision() != self.revision
+            || !self.files.current()
+            || self.session.revision() != self.revision
+        {
             return Err(Error::Stale);
         }
         Ok(())

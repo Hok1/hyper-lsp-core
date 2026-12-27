@@ -256,3 +256,43 @@ fn transient_facts_release_leases_even_without_sqlite() {
     assert_eq!(budget.in_use(), 0);
     assert!(s.list().is_empty());
 }
+
+#[test]
+fn manifest_read_cannot_deliver_after_revocation_during_validation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct RevokingFiles {
+        rt: Runtime,
+        read_pending: AtomicBool,
+    }
+    impl WorkspaceFiles for RevokingFiles {
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            Files.visit(c, f)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            let text = Files.read(uri)?;
+            self.read_pending.store(true, Ordering::Release);
+            Ok(text)
+        }
+        fn current(&self) -> bool {
+            // The inventory is unchanged, but the grant expires during validation.
+            if self.read_pending.swap(false, Ordering::AcqRel) {
+                self.rt.try_revoke().unwrap();
+            }
+            true
+        }
+    }
+
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(4096))).unwrap();
+    let s = rt.session("s").unwrap();
+    let uri = "file:///w/00000";
+    let live = s.handle_with_files(Arc::new(Files));
+    assert_eq!(&*live.read("s", uri).unwrap().text, "base");
+    let h = s.handle_with_files(Arc::new(RevokingFiles {
+        rt,
+        read_pending: AtomicBool::new(false),
+    }));
+    let result = h.read("s", uri);
+    assert!(matches!(s.read("s", uri), Err(Error::Denied)));
+    assert!(matches!(result, Err(Error::Stale | Error::Denied)));
+}

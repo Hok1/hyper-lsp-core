@@ -1,0 +1,17 @@
+name: Disposable Windows change evidence
+on:
+  push:
+    branches: [bench/dynamic-evidence]
+permissions:
+  contents: read
+jobs:
+  dynamic:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          Copy-Item examples/dynamic/windows.rs tests/dynamic.rs
+          cargo test --locked --release -j1 --test dynamic -- --test-threads=1 --nocapture

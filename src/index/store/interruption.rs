@@ -73,10 +73,7 @@ fn interrupted_batch_never_reopens_a_mixed_generation() {
         let mut worker = process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                concat!(
-                    module_path!(),
-                    "::interrupted_batch_never_reopens_a_mixed_generation"
-                ),
+                "index::store::interruption::interrupted_batch_never_reopens_a_mixed_generation",
             ])
             .env(PHASE, phase)
             .spawn()
@@ -87,13 +84,18 @@ fn interrupted_batch_never_reopens_a_mixed_generation() {
         let bytes = journal.metadata().map_or(0, |m| m.len());
         assert_eq!(bytes > 512, phase == "during");
         for grant in [GRANT, "work/tree/grant2"] {
-            assert!(
-                matches!(open(&dir, grant), Err(Error::Denied)),
-                "{phase} {grant}"
-            );
+            match open(&dir, grant) {
+                Err(Error::Denied) => {}
+                Err(err) => panic!("{phase} {grant}: {err:?}"),
+                Ok(rt) => panic!("{phase} {grant}: {:?}", rt.cache_stats()),
+            }
         }
         // Only after the Core checks, allow SQLite to recover this disposable copy.
         let db = rusqlite::Connection::open(dir.join("index-v1.sqlite")).unwrap();
+        let integrity: String = db
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
         let versions: (i64, i64, i64) = db
             .query_row(
                 "SELECT count(*),min(version),max(version) FROM shared_facts_v1",

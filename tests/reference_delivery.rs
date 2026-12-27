@@ -308,3 +308,43 @@ fn implementations_preserve_partial_and_reauthorize_every_dependency() {
     assert_eq!(denied.status, Status::Error);
     assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn ungrouped_navigation_rejects_a_split_surrogate_in_any_target() {
+    for operation in [
+        Operation::Definition,
+        Operation::TypeDefinition,
+        Operation::Implementation,
+        Operation::References,
+    ] {
+        let (_, session, r) = setup(operation);
+        let bound = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
+        let legacy = Handle {
+            workspace: r.workspace_id.clone(),
+            host: Arc::new(Adapter(
+                session.handle_with_files(Arc::new(TargetFiles(|_: &str| {}))),
+                None,
+            )),
+        };
+        for h in [&legacy, &bound] {
+            if h.has_manifest()
+                && matches!(operation, Operation::Implementation | Operation::References)
+            {
+                continue;
+            }
+            let c = Cancellation::default();
+            let run = |items| Delivery::begin(h, &r, &c).finish(r.page(Status::Ok, items));
+            let mut rows = items(0, 3);
+            assert_eq!(run(rows.clone()).items, rows);
+            rows[2].range.start.character = 1;
+            let bad = run(rows);
+            assert_eq!(
+                bad.status,
+                Status::Error,
+                "{operation:?} manifest={}",
+                h.has_manifest()
+            );
+            assert!(!bad.complete && bad.items.is_empty() && bad.next_cursor.is_none());
+        }
+    }
+}

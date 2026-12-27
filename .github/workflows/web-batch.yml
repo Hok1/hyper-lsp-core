@@ -1,7 +1,7 @@
 name: Isolated authorized Web batch
 on:
   push:
-    branches: [bench/web-transient]
+    branches: [bench/commit-boundary]
 permissions:
   contents: read
 jobs:
@@ -35,7 +35,7 @@ jobs:
       - name: Release Web provider comparison
         working-directory: target/app
         run: |
-          cargo test --release -j1 --offline --locked --features persistent --test measure -- --nocapture --test-threads=1 | Tee-Object -FilePath ../measure.log
+          cargo test --release -j1 --offline --locked --features persistent --test boundary --test measure -- --nocapture --test-threads=1 | Tee-Object -FilePath ../measure.log
           if ($LASTEXITCODE -or !(Select-String -Path ../measure.log -Quiet -Pattern '^test result: ok\. 3 passed;')) { throw 'Missing or failed tests' }
       - uses: actions/upload-artifact@v4
         with:

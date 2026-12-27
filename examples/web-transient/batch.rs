@@ -2,6 +2,7 @@
 use super::*;
 use std::{cell::Cell, time::Instant};
 thread_local! {
+    pub static AFTER_INSERT: Cell<Option<Box<dyn FnOnce()>>> = const {Cell::new(None)};
     pub static WIDTH: Cell<usize> = const {Cell::new(0)};
     pub static STOP: Cell<usize> = const {Cell::new(0)};
     static METRICS: Cell<[u64;8]> = const {Cell::new([0;8])};

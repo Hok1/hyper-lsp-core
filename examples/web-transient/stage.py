@@ -36,6 +36,7 @@ patch(sdk/'src/shared.rs',
 patch(sdk/'src/index/store.rs',
  ('let mut checked = Vec::new();','let _save=crate::shared::probe::Tick::new(1);let mut checked = Vec::new();'),
  ('interruption::after_insert();','''interruption::after_insert();
+                if let Some(action)=crate::shared::probe::AFTER_INSERT.take(){action();}
                 use crate::shared::probe::STOP;
                 if STOP.get()>0 {
                     STOP.set(STOP.get()-1);
@@ -75,3 +76,5 @@ shutil.copyfile('docs/fixtures.json',sdk/'docs/fixtures.json')
 (sdk/'examples').mkdir()
 for p in Path('examples').glob('*.rs'):
     shutil.copyfile(p,sdk/'examples'/p.name)
+
+shutil.copyfile(base/'boundary.rs',app/'tests/boundary.rs')

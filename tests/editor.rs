@@ -147,3 +147,56 @@ fn retired_session_cannot_publish_complete_project_diagnostics() {
     rt.try_revoke().unwrap();
     assert_eq!(run(&replacement).status, Status::Stale);
 }
+
+#[test]
+fn formatting_cannot_publish_after_same_version_source_replacement() {
+    struct Reopen;
+    impl EditorProvider for Reopen {
+        fn capabilities(&self) -> Capabilities {
+            Fake.capabilities()
+        }
+        fn query(&self, h: &Handle, q: &Query, _: &Cancellation) -> Outcome<Batch> {
+            let doc = q.document.clone().unwrap();
+            h.apply(&[
+                Change::Close {
+                    session: q.session_id.clone(),
+                    uri: doc.uri.clone(),
+                },
+                Change::Edit {
+                    session: q.session_id.clone(),
+                    document: doc,
+                    text: "replacement".into(),
+                },
+            ])
+            .unwrap();
+            Ok(Batch::default())
+        }
+    }
+    let (_, h) = conformance::fixture_host();
+    let doc = Document {
+        uri: "file:///fixture/Caller.java".into(),
+        version: 2,
+    };
+    h.apply(&[Change::Edit {
+        session: "S1".into(),
+        document: doc.clone(),
+        text: "original".into(),
+    }])
+    .unwrap();
+    let revision = h.revision();
+    let ed = Editor::new(&h, "S1", &|| 0, Some(&Reopen));
+    let ticket = ed.query(
+        "format",
+        Some(doc),
+        Action::Format {
+            selection: None,
+            newline: "\n".into(),
+            style: "default".into(),
+        },
+        1,
+    );
+    let page = ed.run(ticket, &Cancellation::default());
+    assert_eq!(h.revision(), revision);
+    assert_eq!(page.status, Status::Stale);
+    assert!(!page.complete && page.items.is_empty() && page.next.is_none());
+}

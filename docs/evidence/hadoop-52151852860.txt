@@ -1,0 +1,48 @@
+LANES width=1 cpu=Ok(4)
+DIRECT preview_us=191379 visited=177 reads=583 checked_targets=402
+MODEL hadoop cold_us=21435011 facts_us=20895455 parses=0 files=12509 gaps=0 sites=1107209 decls=230811 keys=421867 edges=11846 unique_strings=130052 str_bytes=3646209 decl_bytes=2200709 key_bytes=972948 edge_bytes=77731 dirs=63188 uri_bytes=1868591 lease=16232570
+FIELDS disk=11378688 journal_sample=98912 body=3304630 dictionary=3646266 kinds=["class", "field", "method", "constructor", "interface", "enum", "parameter"] build_us=1140446
+FIELDS verified=12509 denied=true stale=true missing=true
+DIRECT ready_us=21519949 tree_us=14033110 unit_us=5463722 parses=11992 v11=0
+DIRECT oracle_files=12509 chunks=185 oracle_us=36176001
+CONTROL cursor_pages=185 served=36942 all_us=15481069
+SYMBOL hadoop needle=get total=36942 skip=0 p95_us=86845 reads20=8000 raw=[80121, 80494, 80570, 80629, 80981, 81084, 81207, 81316, 81339, 81510, 81623, 82112, 82300, 82304, 82389, 84122, 84136, 86105, 86845, 92667]
+SYMBOL hadoop needle=get total=36942 skip=36800 p95_us=81635 reads20=5680 raw=[77258, 79070, 79216, 79312, 79398, 79642, 79778, 79837, 80001, 80101, 80263, 80593, 80657, 80709, 81152, 81323, 81609, 81617, 81635, 86242]
+SYMBOL hadoop needle=FSNamesystem total=28 skip=0 p95_us=78668 reads20=1120 raw=[71247, 71861, 71929, 71982, 72103, 72157, 72218, 72402, 72532, 72774, 72837, 73002, 73020, 73058, 73090, 73271, 73567, 74239, 78668, 81317]
+SYMBOL hadoop needle=ResourceManagerAdministrationProtocol total=7 skip=0 p95_us=74615 reads20=280 raw=[69867, 69897, 69962, 69978, 70072, 70195, 70240, 70427, 70442, 70584, 70625, 70697, 70818, 70855, 71272, 71303, 71955, 72111, 74615, 82605]
+SYMBOL hadoop needle=__absent_case_3141592 total=0 skip=0 p95_us=71970 reads20=0 raw=[67740, 67876, 68072, 68291, 68329, 68401, 68420, 68458, 68516, 68528, 68537, 68603, 68648, 68773, 69150, 69335, 70067, 70125, 71970, 74445]
+SYMBOL hadoop needle=startSecureHttpServer total=1 skip=0 p95_us=74041 reads20=40 raw=[67388, 67585, 67593, 67806, 68038, 68066, 68114, 68222, 68270, 68383, 68515, 68554, 68602, 69286, 69316, 69842, 69924, 70515, 74041, 74516]
+METHOD definition pass=-2 selected=15 facts=1567231 build_us=280756 resolve_us=363 us=281421 n=1 status=Ok complete=true reads=538 parses=15 peak=16232570
+P95 definition us=70391 raw=[62872, 63087, 63134, 63200, 63266, 63297, 63314, 63320, 63338, 63464, 63511, 63805, 63947, 63994, 64559, 64619, 67480, 69649, 70391, 71200]
+METHOD implementation pass=-2 selected=15 facts=1567231 build_us=184404 resolve_us=10453 us=195267 n=3 status=Ok complete=true reads=542 parses=0 peak=16232570
+P95 implementation us=90734 raw=[82935, 83129, 83287, 83476, 84004, 84083, 84260, 84336, 84445, 84822, 84831, 85312, 85910, 85920, 86269, 87167, 89195, 90539, 90734, 97314]
+METHOD references pass=-2 selected=213 facts=26317088 build_us=2386216 resolve_us=2017 us=2392895 n=200 status=Ok complete=true reads=808 parses=198 peak=30424299
+P95 references us=183758 raw=[174886, 175095, 175149, 175268, 175512, 175540, 175678, 176347, 176954, 177914, 178758, 178993, 179133, 179509, 179902, 180799, 181411, 182797, 183758, 191106]
+DIRECT rejected_old_generation=true rejected_old_revision=true rejected_old_page=true
+CONTROL verified=12507 projected_again=2 new_names=1 untrusted_scan_us=782088
+CONTROL revoked=Err(Stale) stale=Err(Stale) cancelled=Err(Cancelled)
+MIX lanes=1 cold_pws=54030336 cold_cpu=23218.75 ws=86786048 pws=78843904 cpu_ms=94875 exit=0
+LANES width=2 cpu=Ok(4)
+DIRECT preview_us=134004 visited=177 reads=586 checked_targets=404
+MODEL hadoop cold_us=14051489 facts_us=22069869 parses=0 files=12509 gaps=0 sites=1107209 decls=230811 keys=421867 edges=11846 unique_strings=130052 str_bytes=3646209 decl_bytes=2200709 key_bytes=972948 edge_bytes=77731 dirs=63188 uri_bytes=1868591 lease=28230165
+FIELDS disk=11378688 journal_sample=98912 body=3304630 dictionary=3646266 kinds=["class", "field", "method", "constructor", "interface", "enum", "parameter"] build_us=1301322
+FIELDS verified=12509 denied=true stale=true missing=true
+DIRECT ready_us=14135580 tree_us=14860060 unit_us=5645042 parses=11992 v11=0
+DIRECT oracle_files=12509 chunks=185 oracle_us=36544568
+CONTROL cursor_pages=185 served=36942 all_us=15699411
+SYMBOL hadoop needle=get total=36942 skip=0 p95_us=84247 reads20=8000 raw=[80927, 81149, 81463, 81699, 81726, 81735, 81762, 81807, 81814, 81894, 81992, 82226, 82467, 82538, 82816, 82826, 83885, 84207, 84247, 94017]
+SYMBOL hadoop needle=get total=36942 skip=36800 p95_us=80239 reads20=5680 raw=[77368, 77532, 77876, 77961, 78131, 78264, 78269, 78330, 78368, 78435, 78440, 78510, 78747, 79727, 79780, 79902, 79982, 80018, 80239, 80851]
+SYMBOL hadoop needle=FSNamesystem total=28 skip=0 p95_us=73247 reads20=1120 raw=[69593, 69717, 69783, 70141, 70271, 70356, 70424, 70460, 70462, 70483, 70695, 71150, 71199, 71524, 71642, 72158, 72371, 73050, 73247, 82618]
+SYMBOL hadoop needle=ResourceManagerAdministrationProtocol total=7 skip=0 p95_us=76031 reads20=280 raw=[69083, 69115, 69218, 69410, 69443, 69651, 69651, 69986, 70027, 70091, 70325, 70387, 70427, 70775, 70831, 71197, 71199, 71802, 76031, 78748]
+SYMBOL hadoop needle=__absent_case_3141592 total=0 skip=0 p95_us=71859 reads20=0 raw=[66047, 66441, 66458, 66951, 67164, 67167, 67168, 67203, 67617, 67661, 67852, 67924, 68188, 68215, 68296, 68682, 69013, 69161, 71859, 73253]
+SYMBOL hadoop needle=startSecureHttpServer total=1 skip=0 p95_us=72048 reads20=40 raw=[66659, 66705, 67391, 67509, 67523, 67681, 67683, 67770, 67842, 67881, 67912, 68026, 68174, 68198, 68299, 68491, 69271, 69293, 72048, 73808]
+METHOD definition pass=-2 selected=15 facts=1567231 build_us=288048 resolve_us=308 us=288575 n=1 status=Ok complete=true reads=538 parses=15 peak=28230165
+P95 definition us=69579 raw=[61486, 61642, 61738, 61857, 62146, 62188, 62212, 62372, 62460, 62597, 62620, 62748, 62761, 62768, 62820, 63420, 63572, 67849, 69579, 72593]
+METHOD implementation pass=-2 selected=15 facts=1567231 build_us=186588 resolve_us=10532 us=197511 n=3 status=Ok complete=true reads=542 parses=0 peak=28230165
+P95 implementation us=87986 raw=[80716, 80960, 81076, 82261, 82421, 82638, 82927, 83074, 83213, 83214, 83342, 83601, 83647, 83652, 84076, 84198, 84549, 87304, 87986, 89173]
+METHOD references pass=-2 selected=213 facts=26317088 build_us=2317771 resolve_us=2000 us=2324459 n=200 status=Ok complete=true reads=808 parses=198 peak=30424299
+P95 references us=186456 raw=[174699, 174732, 174840, 175298, 175643, 175866, 175899, 176037, 177030, 177386, 177995, 178219, 178429, 178631, 179356, 179617, 185541, 185806, 186456, 188760]
+DIRECT rejected_old_generation=true rejected_old_revision=true rejected_old_page=true
+CONTROL verified=12507 projected_again=2 new_names=1 untrusted_scan_us=759043
+CONTROL revoked=Err(Stale) stale=Err(Stale) cancelled=Err(Cancelled)
+MIX lanes=2 cold_pws=53489664 cold_cpu=24437.5 ws=86687744 pws=77537280 cpu_ms=96484.375 exit=0

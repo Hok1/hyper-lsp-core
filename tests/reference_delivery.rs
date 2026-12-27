@@ -56,6 +56,9 @@ impl HostServices for Legacy {
 }
 
 fn setup() -> (Runtime, Arc<Session>, Request) {
+    setup_with_budget(Arc::new(Budget::new(2_000_000)))
+}
+fn setup_with_budget(budget: Arc<Budget>) -> (Runtime, Arc<Session>, Request) {
     let mut r: Request =
         serde_json::from_value(
             serde_json::from_str::<serde_json::Value>(include_str!("../docs/fixtures.json"))
@@ -63,12 +66,7 @@ fn setup() -> (Runtime, Arc<Session>, Request) {
                 .clone(),
         )
         .unwrap();
-    let rt = Runtime::new(
-        &r.workspace_id,
-        "file:///fixture/",
-        Arc::new(Budget::new(2_000_000)),
-    )
-    .unwrap();
+    let rt = Runtime::new(&r.workspace_id, "file:///fixture/", budget).unwrap();
     let session = rt.session(&r.session_id).unwrap();
     let doc = r.document.as_mut().unwrap();
     doc.version = 1;
@@ -106,8 +104,29 @@ fn items(start: usize, count: usize) -> Vec<Item> {
 
 #[test]
 fn references_read_each_manifest_target_once_per_page() {
-    let (_, session, r) = setup();
-    let dir = std::env::temp_dir().join(format!("core-delivery-{}", std::process::id()));
+    measure_delivery(Operation::References, false);
+    measure_delivery(Operation::References, true);
+}
+
+#[test]
+fn implementation_legacy() {
+    measure_delivery(Operation::Implementation, false);
+}
+
+#[test]
+fn implementation_manifest() {
+    measure_delivery(Operation::Implementation, true);
+}
+
+fn measure_delivery(operation: Operation, manifest: bool) {
+    let budget = Arc::new(Budget::new(2_000_000));
+    let (_, session, mut r) = setup_with_budget(budget.clone());
+    r.operation = operation;
+    r.include_declaration = (operation == Operation::References).then_some(false);
+    let dir = std::env::temp_dir().join(format!(
+        "core-delivery-{}-{operation:?}-{manifest}",
+        std::process::id()
+    ));
     std::fs::create_dir(&dir).unwrap();
     for file in ["A.java", "B.java"] {
         std::fs::write(dir.join(file), "😀run\r\n".repeat(5003)).unwrap();
@@ -116,35 +135,39 @@ fn references_read_each_manifest_target_once_per_page() {
         dir,
         reads: 0.into(),
     });
-    let legacy = Handle {
-        workspace: r.workspace_id.clone(),
-        host: Arc::new(Legacy(session.handle_with_files(files.clone()))),
-    };
     let bound = session.handle_with_files(files.clone());
-    let c = Cancellation::default();
-    let mut counts = vec![];
-    for h in [&legacy, &bound] {
-        let mut elapsed = std::time::Duration::ZERO;
-        let mut delivered = 0;
-        for first in (0..10006).step_by(200) {
-            let expected = items(first, (10006 - first).min(200));
-            let page = r.page(Status::Ok, expected.clone());
-            let start = Instant::now();
-            let result = Delivery::begin(h, &r, &c).finish(page);
-            elapsed += start.elapsed();
-            assert_eq!(result.status, Status::Ok);
-            assert_eq!(result.items, expected);
-            delivered += result.items.len();
+    let h = if manifest {
+        bound
+    } else {
+        Handle {
+            workspace: r.workspace_id.clone(),
+            host: Arc::new(Legacy(bound)),
         }
-        let reads = files.reads.swap(0, Ordering::Relaxed);
-        println!(
-            "manifest={} delivered={delivered} target_reads={reads} elapsed={elapsed:?}",
-            h.has_manifest()
-        );
-        counts.push(reads);
+    };
+    let c = Cancellation::default();
+    let mut elapsed = std::time::Duration::ZERO;
+    let mut delivered = 0;
+    for first in (0..10006).step_by(200) {
+        let expected = items(first, (10006 - first).min(200));
+        let page = r.page(Status::Ok, expected.clone());
+        let start = Instant::now();
+        let result = Delivery::begin(&h, &r, &c).finish(page);
+        elapsed += start.elapsed();
+        assert_eq!(result.status, Status::Ok);
+        assert_eq!(result.items, expected);
+        delivered += result.items.len();
     }
+    let reads = files.reads.swap(0, Ordering::Relaxed);
+    println!(
+        "operation={operation:?} manifest={manifest} delivered={delivered} target_reads={reads} elapsed_us={} lease_peak={} remaining={}",
+        elapsed.as_micros(),
+        budget.peak(),
+        budget.in_use()
+    );
     std::fs::remove_dir_all(&files.dir).unwrap();
-    assert_eq!(counts, [10006, 102]);
+    assert_eq!(delivered, 10006);
+    assert_eq!(budget.in_use(), 0);
+    assert_eq!(reads, if manifest { 102 } else { 10006 });
 }
 
 struct TargetFiles<F>(F);

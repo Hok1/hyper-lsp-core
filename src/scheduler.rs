@@ -259,7 +259,7 @@ impl<K: Ord + Clone, T> HotCache<K, T> {
         self.items.remove(&key);
         let lease = loop {
             if self.items.len() < self.capacity
-                && let Ok(lease) = self.budget.reserve(bytes)
+                && let Ok(lease) = self.budget.reserve_spare(bytes)
             {
                 break lease;
             }

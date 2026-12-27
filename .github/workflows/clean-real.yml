@@ -1,0 +1,69 @@
+name: Paired SQLite read cost
+on:
+  push:
+    branches: [bench/read-cost]
+permissions:
+  contents: read
+jobs:
+  actual:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-rust-lsp
+          ref: f1625d565e7c91b98c039a7c085431cceda0ab30
+          path: target/provider
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/Awesome-Agent-Workflow
+          ref: bd36090328ecf62f6df3fdef014335bd7d85352d
+          persist-credentials: false
+          path: target/app/public
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /desktop/src-tauri/**/*.rs
+            /desktop/src-tauri/**/Cargo.toml
+      - working-directory: target/app
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil
+          root=Path('public/desktop/src-tauri')
+          paths=sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and (p.suffix=='.rs' or p.name=='Cargo.toml'))
+          assert len(paths)==245
+          Path('snapshot.txt').write_text('\n'.join(paths),encoding='utf8')
+          for name in ('src','tests','fixtures'): shutil.copytree('../provider/'+name,name)
+          for name in ('Cargo.toml','Cargo.lock','profile_owner.py','measure.rs'): shutil.copyfile('../provider/'+name,name)
+          def patch(file,a,b):
+              p=Path(file)
+              s=p.read_text(encoding='utf8')
+              assert s.count(a)==1,a
+              p.write_text(s.replace(a,b),encoding='utf8')
+          rev='2e88061b19c1fad6585d2cd3a5ea0c49914c9f97'
+          patch('Cargo.toml',f'git = "https://github.com/Hok1/hyper-lsp-core", rev = "{rev}"','path = "../.."')
+          patch('Cargo.lock',f'source = "git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}"\n','')
+
+          patch('measure.rs','phase=="equal" || mode=="reopen"','phase=="equal"')
+          patch('measure.rs','let t=Instant::now();','hyper_lsp_core::timing::take();let t=Instant::now();')
+          patch('measure.rs','let a=stats();','let a=stats();println!("READ {mode} {name} {phase} {n} {ms:.3} {:?} hits={} parses={} reads={} lease={}",hyper_lsp_core::timing::take(),a.hits-b.hits,rust.parses()-parses,files.1.load(Relaxed),budget.peak());')
+          patch('measure.rs','rt.revoke();let denied','if mode=="memory"{rt.revoke();let denied')
+          patch('measure.rs','!denied.complete);','!denied.complete);}')
+          import runpy
+          runpy.run_path('../../examples/read_cost/setup.py')
+      - working-directory: target/app
+        run: |
+          python -I profile_owner.py
+          if ($LASTEXITCODE){exit 1}
+          cargo fetch --locked
+          if ($LASTEXITCODE){exit 1}
+          foreach ($case in 'seed','memory','a','b','c','c','b','a') {
+            $env:PHASE=if($case -in 'seed','memory'){$case}else{'reopen'}
+            $env:VARIANT=$case
+            Write-Output "VARIANT=$case"
+            cargo test -j1 --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
+            if ($LASTEXITCODE){exit 1}
+          }

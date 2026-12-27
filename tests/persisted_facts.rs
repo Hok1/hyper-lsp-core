@@ -1912,3 +1912,45 @@ fn disk_hit_never_masks_same_length_edit_or_new_draft() {
     b.release(None);
     assert_eq!(budget.in_use(), base);
 }
+
+#[test]
+fn idle_verified_hits_yield_to_other_worktrees_and_direct_host_reservations() {
+    let first = CacheDir::new();
+    let second = CacheDir::new();
+    let budget = Arc::new(Budget::new(1_048_576));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &first.0, DISK).unwrap();
+    let open = || Runtime::open_cached("W1/tree2/grant2", ROOT, budget.clone(), &second.0, DISK);
+    let id = key("joint");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, id.clone(), &calls);
+    let h = rt
+        .session("s")
+        .unwrap()
+        .handle_with_files(Arc::new(Source("alpha")));
+    let read = || {
+        h.read_with_facts("s", &id, X, &Cancellation::default())
+            .unwrap()
+    };
+    let connection = rt.cache_stats().unwrap().reserved_bytes;
+    assert_eq!(connection * 2, 1_048_576);
+    drop(read());
+    drop(read());
+    assert!(budget.in_use() > connection);
+    let other = open().expect("idle cache must yield to another SQLite connection");
+    assert_eq!(budget.in_use(), connection * 2);
+    drop(other);
+    drop(read());
+    let work = budget
+        .reserve(connection)
+        .expect("host allocation must reclaim idle facts");
+    drop(work);
+    let pinned = read();
+    assert!(matches!(open(), Err(Error::BudgetExceeded)));
+    assert!(pinned.facts.as_slice().ends_with(b"alpha"));
+    drop(pinned);
+    drop(open().unwrap());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(h);
+    drop(rt);
+    assert_eq!(budget.in_use(), 0);
+}

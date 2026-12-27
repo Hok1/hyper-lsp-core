@@ -269,6 +269,14 @@ impl<'a> Editor<'a> {
         {
             return Err(Status::Stale);
         }
+        // Provider callbacks may outlive the authorized session, even if a
+        // replacement opens the same URI at the same document version.
+        if q.generation != (self.generation)() || !self.h.matches_revision(q.revision) {
+            return Err(Status::Stale);
+        }
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
         Ok(())
     }
     pub fn revalidate(&self, page: &Page, c: &Cancellation) -> Outcome<()> {

@@ -340,6 +340,7 @@ fn editor_fences_events_during_final_capability_check() {
     for (event, expected) in [
         ("unchanged", Status::Ok),
         ("reopen", Status::Stale),
+        ("generation", Status::Stale),
         ("revoke", Status::Stale),
         ("cancel", Status::Cancelled),
     ] {
@@ -353,6 +354,8 @@ fn editor_fences_events_during_final_capability_check() {
             version: 1,
         };
         let fired = std::sync::atomic::AtomicBool::new(false);
+        let replacement = std::sync::OnceLock::new();
+        let epoch = std::sync::atomic::AtomicU64::new(0);
         let callback = || {
             if files.0.load(Ordering::SeqCst) != 2 || fired.swap(true, Ordering::SeqCst) {
                 return;
@@ -368,14 +371,17 @@ fn editor_fences_events_during_final_capability_check() {
                     }])
                     .unwrap();
                     assert_eq!(fresh.read("S1", &doc.uri).unwrap().version, doc.version);
+                    assert!(replacement.set(fresh).is_ok());
                 }
+                "generation" => epoch.store(1, Ordering::SeqCst),
                 "revoke" => rt.try_revoke().unwrap(),
                 "cancel" => c.cancel(),
                 _ => {}
             }
         };
         let provider = Probe(&callback);
-        let ed = Editor::new(&h, "S1", &|| 0, Some(&provider));
+        let generation = || epoch.load(Ordering::SeqCst);
+        let ed = Editor::new(&h, "S1", &generation, Some(&provider));
         let q = ed.query(
             "file",
             Some(doc.clone()),

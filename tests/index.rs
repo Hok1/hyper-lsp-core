@@ -437,3 +437,112 @@ fn global_quota_counts_protected_files_but_reclaims_other_idle_worktrees() {
     assert!(!active.join("index-v1.sqlite").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn indexed_cursor_cannot_skip_restored_symbols_after_overlay_close() {
+    let dir = std::env::temp_dir().join(format!("hyper-overlay-cursor-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = Index::open(&dir, "W1").unwrap();
+    let item = conformance::fixture_host().0.targets.remove(0);
+    let uri = item.uri.clone();
+    let facts = ["run", "runner"].map(|name| Fact::Symbol {
+        item: Item {
+            name: name.into(),
+            ..item.clone()
+        },
+        module: "m".into(),
+        qualified_name: format!("Api.{name}"),
+        signature: "()".into(),
+    });
+    let c = Cancellation::default();
+    db.replace(
+        0,
+        &[Replacement {
+            uri: uri.clone(),
+            facts: facts.into(),
+        }],
+        &c,
+    )
+    .unwrap();
+    let host = MemoryHost::indexed(
+        "file:///fixture/",
+        4096,
+        [(uri.clone(), "saved".into())].into(),
+        db,
+    )
+    .unwrap();
+    let mut r: Request = serde_json::from_value(serde_json::json!({
+        "contract":"H1","requestId":"first","workspaceId":"W1","sessionId":"A",
+        "operation":"workspaceSymbol","query":"run","revision":1,"limit":1
+    }))
+    .unwrap();
+    let mut peer = r.clone();
+    peer.session_id = "B".into();
+    peer.cursor = host.workspace_symbols(&peer, &c).unwrap().next_cursor;
+    assert!(peer.cursor.is_some());
+    host.apply(&[Change::Edit {
+        session: "A".into(),
+        document: Document {
+            uri: uri.clone(),
+            version: 2,
+        },
+        text: "private".into(),
+    }])
+    .unwrap();
+    let first = host.workspace_symbols(&r, &c).unwrap();
+    assert_eq!(first.status, Status::Partial);
+    assert!(first.items.is_empty() && first.next_cursor.is_some());
+    r.cursor = first.next_cursor;
+    r.request_id = "next".into();
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert_eq!(
+        host.workspace_symbols(&r, &cancelled),
+        Err(Error::Cancelled)
+    );
+    let mut changed = r.clone();
+    changed.query = Some("runner".into());
+    assert_eq!(host.workspace_symbols(&changed, &c), Err(Error::Stale));
+    changed = r.clone();
+    changed.session_id = "B".into();
+    assert_eq!(host.workspace_symbols(&changed, &c), Err(Error::Stale));
+    assert!(
+        host.apply(&[Change::Edit {
+            session: "A".into(),
+            document: Document {
+                uri: uri.clone(),
+                version: 1
+            },
+            text: "late".into(),
+        }])
+        .is_err()
+    );
+    assert_eq!(
+        host.workspace_symbols(&r, &c).unwrap().status,
+        Status::Partial
+    );
+    host.apply(&[Change::Close {
+        session: "A".into(),
+        uri,
+    }])
+    .unwrap();
+    assert!(matches!(host.workspace_symbols(&r, &c), Err(Error::Stale)));
+    assert_eq!(
+        host.workspace_symbols(&peer, &c).unwrap().items[0].name,
+        "runner"
+    );
+    r.cursor = None;
+    let fresh = host.workspace_symbols(&r, &c).unwrap();
+    assert_eq!(fresh.items[0].name, "run");
+    host.release(Some("A"));
+    let new_session = host.workspace_symbols(&r, &c).unwrap();
+    r.cursor = fresh.next_cursor;
+    assert_eq!(host.workspace_symbols(&r, &c), Err(Error::Stale));
+    r.cursor = new_session.next_cursor;
+    assert_eq!(
+        host.workspace_symbols(&r, &c).unwrap().items[0].name,
+        "runner"
+    );
+    drop(host);
+    std::fs::remove_dir_all(dir).unwrap();
+}

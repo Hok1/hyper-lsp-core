@@ -58,7 +58,7 @@ jobs:
           patch('measure.rs','!denied.complete);','!denied.complete);}')
           patch('measure.rs','assert_eq!(a.hits-b.hits,223);','assert_eq!(a.hits-b.hits,if std::env::var("VARIANT").unwrap()!="base" && n>0{0}else{223});')
           patch('measure.rs','println!("fences {mode} ok");','println!("fences {mode} ok");')
-          patch('measure.rs','println!("fences {mode} ok");\n }','println!("fences {mode} ok");\n } drop((s,rust,rt));assert_eq!(budget.in_use(),0);')
+          patch('measure.rs','println!("fences {mode} ok");\n }','println!("fences {mode} ok");\n } let before=budget.in_use();drop(s);let idle=budget.in_use();let reserved=rt.cache_stats().unwrap_or_default().reserved_bytes;assert_eq!(idle,reserved);drop((rust,rt));assert_eq!(budget.in_use(),0);println!("RELEASE active={before} idle={idle} exit=0");')
       - working-directory: target/app
         run: |
           python -I profile_owner.py

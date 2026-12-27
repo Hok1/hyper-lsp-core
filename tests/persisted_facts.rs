@@ -1514,3 +1514,180 @@ fn verify_dense_pages(h: &Handle, data: &[u8]) {
         }
     }
 }
+
+// Verification-only, synthetic opaque bytes. The host replay covers real codecs.
+const LANES: [(&str, &str); 3] = [
+    ("java", "file:///fixture/Item.java"),
+    ("web", "file:///fixture/app.ts"),
+    ("rust", "file:///fixture/src/lib.rs"),
+];
+
+#[test]
+fn mixed_upgrade_and_atomic_pressure() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(100_000_000));
+    let c = Cancellation::default();
+    for (step, versions) in [[7, 10, 9], [9, 15, 11], [9, 20, 13], [9, 24, 16]]
+        .into_iter()
+        .enumerate()
+    {
+        for warm in [false, true] {
+            let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+            let counts = Arc::new([const { AtomicUsize::new(0) }; 3]);
+            let ids = std::array::from_fn::<_, 3, _>(|i| Analysis {
+                version: versions[i],
+                ..key(LANES[i].0)
+            });
+            for (i, id) in ids.iter().enumerate() {
+                let count = counts.clone();
+                let version = id.version;
+                rt.install_elastic(id.clone(), move |_, _, _, out| {
+                    count[i].fetch_add(1, Ordering::Relaxed);
+                    let _scratch = out.scratch((i + 1) * 1_000_000)?;
+                    out.append(&version.to_le_bytes())
+                })
+                .unwrap();
+            }
+            rt.apply(&LANES.map(|(_, uri)| save(uri, "Item"))).unwrap();
+            let s = rt.session("s").unwrap();
+            let views: Vec<_> = ids
+                .iter()
+                .zip(LANES)
+                .map(|(id, (_, uri))| s.view(id, uri).unwrap())
+                .collect();
+            if step == 0 && !warm {
+                let peer = budget.reserve(98_000_000).unwrap();
+                let before = budget.in_use();
+                assert!(matches!(
+                    s.facts_batch(&views, &c),
+                    Err(Error::BudgetExceeded)
+                ));
+                assert_eq!(rt.cache_stats().unwrap().writes, 0);
+                assert_eq!(budget.in_use(), before);
+                assert_eq!(
+                    counts.each_ref().map(|n| n.swap(0, Ordering::Relaxed)),
+                    [1, 1, 0]
+                );
+                drop(peer);
+            }
+            let rows = s.facts_batch(&views, &c).unwrap();
+            for (r, v) in rows.iter().zip(versions) {
+                assert_eq!(r.as_slice(), v.to_le_bytes());
+            }
+            let calls = counts.each_ref().map(|n| n.load(Ordering::Relaxed));
+            assert_eq!(
+                calls,
+                if warm {
+                    [0; 3]
+                } else if step < 2 {
+                    [1; 3]
+                } else {
+                    [0, 1, 1]
+                }
+            );
+            let stats = rt.cache_stats().unwrap();
+            let writes = calls.iter().sum::<usize>() as u64;
+            assert_eq!(
+                (stats.writes, stats.hits, stats.last_error),
+                (writes, 3 - writes, None)
+            );
+            drop(rows);
+            drop(s);
+            drop(rt);
+            println!(
+                "grant-matrix versions={versions:?} warm={warm} calls={calls:?} hits={} writes={writes} remaining={}",
+                stats.hits,
+                budget.in_use()
+            );
+            assert_eq!(budget.in_use(), 0);
+        }
+    }
+}
+
+#[test]
+fn mixed_live_leases_cancel_and_revoke() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    for revoke in [false, true] {
+        let dir = CacheDir::new();
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+        let (ready, events) = mpsc::channel();
+        for (i, (name, _)) in LANES.iter().enumerate() {
+            let ready = ready.clone();
+            rt.install_elastic(key(name), move |_, _, _, out| {
+                let _scratch = out.scratch((i + 1) * 1_000_000)?;
+                out.append(b"Item")?;
+                let (resume, wait) = mpsc::channel();
+                ready.send(resume).map_err(|_| Error::Unavailable)?;
+                wait.recv_timeout(Duration::from_secs(15))
+                    .map_err(|_| Error::Unavailable)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        rt.apply(&LANES.map(|(_, uri)| save(uri, "Item"))).unwrap();
+        let s = rt.session("s").unwrap();
+        let tokens = LANES.map(|_| Cancellation::default());
+        let live = std::thread::scope(|scope| {
+            let jobs = LANES
+                .into_iter()
+                .zip(&tokens)
+                .map(|((name, uri), c)| {
+                    let s = s.clone();
+                    scope.spawn(move || {
+                        let v = s.view(&key(name), uri)?;
+                        s.facts_batch(&[v], c).map(|rows| rows.len())
+                    })
+                })
+                .collect::<Vec<_>>();
+            let gates: Vec<_> = (0..3)
+                .map(|_| events.recv_timeout(Duration::from_secs(15)).unwrap())
+                .collect();
+            let live = budget.in_use();
+            assert!(live >= 6_000_000 + 524288);
+            if revoke {
+                rt.try_revoke().unwrap()
+            } else {
+                tokens[1].cancel()
+            }
+            for gate in gates {
+                gate.send(()).unwrap()
+            }
+            for (i, job) in jobs.into_iter().enumerate() {
+                let result = job.join().unwrap();
+                if revoke {
+                    assert!(result.is_err())
+                } else if i == 1 {
+                    assert_eq!(result, Err(Error::Cancelled))
+                } else {
+                    assert_eq!(result, Ok(1))
+                }
+            }
+            live
+        });
+        drop(s);
+        drop(rt);
+        assert_eq!(budget.in_use(), 0);
+        let db = rusqlite::Connection::open_with_flags(
+            dir.0.join("index-v1.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let names:String=db.query_row("SELECT coalesce(group_concat(provider,','),'') FROM (SELECT provider FROM shared_facts_v1 ORDER BY provider)",[],|r|r.get(0)).unwrap();
+        drop(db);
+        assert_eq!(names, if revoke { "" } else { "java,rust" });
+        if revoke {
+            assert!(matches!(
+                Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK),
+                Err(Error::Denied)
+            ));
+            assert_eq!(budget.in_use(), 0);
+        }
+        println!(
+            "grant-live revoked={revoke} held={live} peak={} remaining={} rows={names:?}",
+            budget.peak(),
+            budget.in_use()
+        );
+    }
+}

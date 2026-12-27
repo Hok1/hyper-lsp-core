@@ -31,9 +31,22 @@ impl WorkspaceFiles for Files {
     }
 }
 
-// Same callbacks with no snapshot-manifest guarantee, as on a legacy host.
-struct Legacy(Handle);
-impl HostServices for Legacy {
+const EXTERNAL: &str = "file:///dependency/External.java";
+// The legacy control hides the binding. The dependency case forwards it.
+struct Adapter(Handle, Option<Arc<AtomicUsize>>);
+impl HostServices for Adapter {
+    fn has_manifest(&self) -> bool {
+        self.1.is_some() && self.0.has_manifest()
+    }
+    fn read_dependency(&self, uri: &str) -> Result<Arc<str>> {
+        if uri == EXTERNAL
+            && let Some(reads) = &self.1
+            && reads.fetch_add(1, Ordering::Relaxed) < 2
+        {
+            return Ok("😀run\r\n😀run".into());
+        }
+        Err(Error::Denied)
+    }
     fn read(&self, s: &str, uri: &str) -> Result<Snapshot> {
         self.0.read(s, uri)
     }
@@ -55,10 +68,13 @@ impl HostServices for Legacy {
     fn release(&self, _: Option<&str>) {}
 }
 
-fn setup() -> (Runtime, Arc<Session>, Request) {
-    setup_with_budget(Arc::new(Budget::new(2_000_000)))
+fn setup(operation: Operation) -> (Runtime, Arc<Session>, Request) {
+    setup_with_budget(Arc::new(Budget::new(2_000_000)), operation)
 }
-fn setup_with_budget(budget: Arc<Budget>) -> (Runtime, Arc<Session>, Request) {
+fn setup_with_budget(
+    budget: Arc<Budget>,
+    operation: Operation,
+) -> (Runtime, Arc<Session>, Request) {
     let mut r: Request =
         serde_json::from_value(
             serde_json::from_str::<serde_json::Value>(include_str!("../docs/fixtures.json"))
@@ -79,8 +95,8 @@ fn setup_with_budget(budget: Arc<Budget>) -> (Runtime, Arc<Session>, Request) {
         line: 0,
         character: 0,
     });
-    r.operation = Operation::References;
-    r.include_declaration = Some(false);
+    r.operation = operation;
+    r.include_declaration = (operation == Operation::References).then_some(false);
     r.revision = session.revision();
     r.limit = Some(200);
     (rt, session, r)
@@ -120,9 +136,7 @@ fn implementation_manifest() {
 
 fn measure_delivery(operation: Operation, manifest: bool) {
     let budget = Arc::new(Budget::new(2_000_000));
-    let (_, session, mut r) = setup_with_budget(budget.clone());
-    r.operation = operation;
-    r.include_declaration = (operation == Operation::References).then_some(false);
+    let (_, session, r) = setup_with_budget(budget.clone(), operation);
     let dir = std::env::temp_dir().join(format!(
         "core-delivery-{}-{operation:?}-{manifest}",
         std::process::id()
@@ -141,7 +155,7 @@ fn measure_delivery(operation: Operation, manifest: bool) {
     } else {
         Handle {
             workspace: r.workspace_id.clone(),
-            host: Arc::new(Legacy(bound)),
+            host: Arc::new(Adapter(bound, None)),
         }
     };
     let c = Cancellation::default();
@@ -190,73 +204,107 @@ impl<F: Fn(&str) + Send + Sync> WorkspaceFiles for TargetFiles<F> {
 
 #[test]
 fn cancellation_in_final_source_confirmation_wins() {
-    let (rt, session, mut r) = setup();
-    rt.apply(&[Change::Deleted { uri: SOURCE.into() }]).unwrap();
-    r.revision = session.revision();
-    let c = Cancellation::default();
-    let token = c.clone();
-    let reads = AtomicUsize::new(0);
-    let h = session.handle_with_files(Arc::new(TargetFiles(move |uri: &str| {
-        if uri == SOURCE && reads.fetch_add(1, Ordering::Relaxed) == 1 {
-            token.cancel();
-        }
-    })));
-    let page = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 4)));
-    assert_eq!(page.status, Status::Cancelled);
-    assert!(page.items.is_empty() && !page.complete);
+    for operation in [Operation::References, Operation::Implementation] {
+        let (rt, session, mut r) = setup(operation);
+        rt.apply(&[Change::Deleted { uri: SOURCE.into() }]).unwrap();
+        r.revision = session.revision();
+        let c = Cancellation::default();
+        let token = c.clone();
+        let reads = AtomicUsize::new(0);
+        let h = session.handle_with_files(Arc::new(TargetFiles(move |uri: &str| {
+            if uri == SOURCE && reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                token.cancel();
+            }
+        })));
+        let page = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 4)));
+        assert_eq!(page.status, Status::Cancelled);
+        assert!(page.items.is_empty() && !page.complete);
+    }
 }
 
 #[test]
 fn repeated_target_keeps_every_utf16_endpoint_and_path_check() {
-    let (_, session, r) = setup();
-    let h = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
-    let c = Cancellation::default();
-    let run = |items| Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
-    let mut valid = items(0, 4);
-    valid.reverse();
-    assert_eq!(run(valid.clone()).items, valid);
-    for (line, character) in [(0, 1), (0, 6), (2, 0)] {
-        let mut invalid = valid.clone();
-        invalid[3].range.end = Position { line, character };
-        invalid[3].range.start.character = 0;
-        let page = run(invalid);
-        assert_eq!(page.status, Status::Error);
-        assert!(page.items.is_empty() && !page.complete);
-    }
-    for uri in ["file:///outside/A.java", "file:///fixture/unknown"] {
-        let mut invalid = valid.clone();
-        invalid[3].uri = uri.into();
-        assert_eq!(run(invalid).status, Status::Error);
+    for operation in [Operation::References, Operation::Implementation] {
+        let (_, session, r) = setup(operation);
+        let h = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
+        let c = Cancellation::default();
+        let run = |items| Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
+        let mut valid = items(0, 4);
+        valid.reverse();
+        assert_eq!(run(valid.clone()).items, valid);
+        for (line, character) in [(0, 1), (0, 6), (2, 0)] {
+            let mut invalid = valid.clone();
+            invalid[3].range.end = Position { line, character };
+            invalid[3].range.start.character = 0;
+            let page = run(invalid);
+            assert_eq!(page.status, Status::Error);
+            assert!(page.items.is_empty() && !page.complete);
+        }
+        for uri in ["file:///outside/A.java", "file:///fixture/unknown"] {
+            let mut invalid = valid.clone();
+            invalid[3].uri = uri.into();
+            assert_eq!(run(invalid).status, Status::Error);
+        }
     }
 }
 
 #[test]
 fn cancel_revoke_or_edit_during_manifest_reads_discards_the_whole_page() {
-    for (action, expected) in [
-        ("cancel", Status::Cancelled),
-        ("revoke", Status::Stale),
-        ("edit", Status::Stale),
-    ] {
-        let (rt, session, r) = setup();
-        let c = Cancellation::default();
-        let token = c.clone();
-        let h = session.handle_with_files(Arc::new(TargetFiles(move |uri: &str| {
-            if uri == B {
-                match action {
-                    "cancel" => token.cancel(),
-                    "revoke" => rt.try_revoke().unwrap(),
-                    _ => {
-                        rt.apply(&[Change::Saved {
-                            uri: A.into(),
-                            text: "changed".into(),
-                        }])
-                        .unwrap();
+    for operation in [Operation::References, Operation::Implementation] {
+        for (action, expected) in [
+            ("cancel", Status::Cancelled),
+            ("revoke", Status::Stale),
+            ("edit", Status::Stale),
+        ] {
+            let (rt, session, r) = setup(operation);
+            let c = Cancellation::default();
+            let token = c.clone();
+            let h = session.handle_with_files(Arc::new(TargetFiles(move |uri: &str| {
+                if uri == B {
+                    match action {
+                        "cancel" => token.cancel(),
+                        "revoke" => rt.try_revoke().unwrap(),
+                        _ => {
+                            rt.apply(&[Change::Saved {
+                                uri: A.into(),
+                                text: "changed".into(),
+                            }])
+                            .unwrap();
+                        }
                     }
                 }
-            }
-        })));
-        let page = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 4)));
-        assert_eq!(page.status, expected);
-        assert!(page.items.is_empty() && !page.complete && page.next_cursor.is_none());
+            })));
+            let page = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 4)));
+            assert_eq!(page.status, expected);
+            assert!(page.items.is_empty() && !page.complete && page.next_cursor.is_none());
+        }
     }
+}
+
+#[test]
+fn implementations_preserve_partial_and_reauthorize_every_dependency() {
+    let (_, session, mut r) = setup(Operation::Implementation);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let bound = session.handle_with_files(Arc::new(TargetFiles(|_: &str| {})));
+    let h = Handle {
+        workspace: r.workspace_id.clone(),
+        host: Arc::new(Adapter(bound, Some(reads.clone()))),
+    };
+    let c = Cancellation::default();
+    let mut mixed = items(0, 4);
+    mixed[1].uri = EXTERNAL.into();
+    mixed[3].uri = EXTERNAL.into();
+    let mut partial = r.page(Status::Partial, mixed[..3].to_vec());
+    partial.reason = Some("unresolved hierarchy".into());
+    assert_eq!(Delivery::begin(&h, &r, &c).finish(partial.clone()), partial);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    let rejected = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, mixed.clone()));
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
+    assert_eq!(rejected.status, Status::Error);
+    assert!(!rejected.complete && rejected.items.is_empty());
+    r.operation = Operation::References;
+    r.include_declaration = Some(false);
+    let denied = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, mixed));
+    assert_eq!(denied.status, Status::Error);
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
 }

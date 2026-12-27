@@ -494,6 +494,29 @@ fn indexed_cursor_cannot_skip_restored_symbols_after_overlay_close() {
     assert!(first.items.is_empty() && first.next_cursor.is_some());
     r.cursor = first.next_cursor;
     r.request_id = "next".into();
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert_eq!(
+        host.workspace_symbols(&r, &cancelled),
+        Err(Error::Cancelled)
+    );
+    let mut changed = r.clone();
+    changed.query = Some("runner".into());
+    assert_eq!(host.workspace_symbols(&changed, &c), Err(Error::Stale));
+    changed = r.clone();
+    changed.session_id = "B".into();
+    assert_eq!(host.workspace_symbols(&changed, &c), Err(Error::Stale));
+    assert!(
+        host.apply(&[Change::Edit {
+            session: "A".into(),
+            document: Document {
+                uri: uri.clone(),
+                version: 1
+            },
+            text: "late".into(),
+        }])
+        .is_err()
+    );
     assert_eq!(
         host.workspace_symbols(&r, &c).unwrap().status,
         Status::Partial
@@ -509,7 +532,17 @@ fn indexed_cursor_cannot_skip_restored_symbols_after_overlay_close() {
         "runner"
     );
     r.cursor = None;
-    assert_eq!(host.workspace_symbols(&r, &c).unwrap().items[0].name, "run");
+    let fresh = host.workspace_symbols(&r, &c).unwrap();
+    assert_eq!(fresh.items[0].name, "run");
+    host.release(Some("A"));
+    let new_session = host.workspace_symbols(&r, &c).unwrap();
+    r.cursor = fresh.next_cursor;
+    assert_eq!(host.workspace_symbols(&r, &c), Err(Error::Stale));
+    r.cursor = new_session.next_cursor;
+    assert_eq!(
+        host.workspace_symbols(&r, &c).unwrap().items[0].name,
+        "runner"
+    );
     drop(host);
     std::fs::remove_dir_all(dir).unwrap();
 }

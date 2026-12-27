@@ -227,10 +227,16 @@ impl std::ops::Deref for Handle {
         self.host.as_ref()
     }
 }
+#[cfg(feature = "sqlite")]
+struct Indexed {
+    db: index::Index,
+    // One opaque scope per paging session, never per request, row or page.
+    scopes: BTreeMap<String, u64>,
+}
 #[derive(Default)]
 struct State {
     #[cfg(feature = "sqlite")]
-    index: Option<std::sync::Mutex<index::Index>>,
+    index: Option<std::sync::Mutex<Indexed>>,
     listeners: Vec<std::sync::mpsc::SyncSender<Applied>>,
     revision: u64,
     base: BTreeMap<String, Arc<str>>,
@@ -252,7 +258,10 @@ impl MemoryHost {
     ) -> Result<Self> {
         let revision = db.snapshot()?.revision;
         let mut host = Self::new(root, bytes, revision, base);
-        host.state.get_mut().unwrap().index = Some(std::sync::Mutex::new(db));
+        host.state.get_mut().unwrap().index = Some(std::sync::Mutex::new(Indexed {
+            db,
+            scopes: BTreeMap::new(),
+        }));
         Ok(host)
     }
     /// Inject only trusted, explicitly authorized external snapshots.
@@ -388,6 +397,7 @@ impl HostServices for MemoryHost {
             .unwrap()
             .get_mut()
             .unwrap()
+            .db
             .replace(expected, changes, cancel)?;
         state.revision = revision;
         let event = Applied {
@@ -440,9 +450,18 @@ impl HostServices for MemoryHost {
         self.apply_tracked(changes, |_, _| Ok(()))
     }
     fn release(&self, session: Option<&str>) {
-        self.state
-            .write()
-            .unwrap()
+        let mut state = self.state.write().unwrap();
+        #[cfg(feature = "sqlite")]
+        if let Some(index) = &mut state.index {
+            let scopes = &mut index.get_mut().unwrap().scopes;
+            match session {
+                Some(id) => {
+                    scopes.remove(id);
+                }
+                None => scopes.clear(),
+            }
+        }
+        state
             .overlays
             .retain(|(id, _), _| session.is_some_and(|s| s != id))
     }
@@ -551,7 +570,7 @@ impl MemoryHost {
                         facts: vec![],
                     })
                     .collect();
-                db.get_mut().unwrap().replace_pending(
+                db.get_mut().unwrap().db.replace_pending(
                     expected,
                     &removed,
                     &Cancellation::default(),
@@ -572,6 +591,16 @@ impl MemoryHost {
                 }
             }
             s.revision = next;
+        }
+        // Retire cursors only after the entire change set has succeeded.
+        #[cfg(feature = "sqlite")]
+        if let Some(index) = &mut s.index {
+            let scopes = &mut index.get_mut().unwrap().scopes;
+            for change in changes {
+                if let Change::Edit { session, .. } | Change::Close { session, .. } = change {
+                    scopes.remove(session);
+                }
+            }
         }
         s.overlays = edits;
         let event = Applied {
@@ -715,13 +744,30 @@ impl MemoryHost {
     /// Disk recall only. Suppress changed files until the language provider merges its overlay.
     pub fn workspace_symbols(&self, r: &Request, c: &Cancellation) -> Result<Page> {
         let state = self.state.read().unwrap();
-        let db = state
+        let mut index = state
             .index
             .as_ref()
             .ok_or(Error::Unavailable)?
             .lock()
             .map_err(|_| Error::Unavailable)?;
-        let mut page = db.snapshot()?.symbols(r, c)?;
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut continuation;
+        let request = if let Some(token) = &r.cursor {
+            let scope = index.scopes.get(&r.session_id).ok_or(Error::Stale)?;
+            continuation = r.clone();
+            continuation.cursor = Some(
+                token
+                    .strip_prefix(&format!("{scope}:"))
+                    .ok_or(Error::Stale)?
+                    .into(),
+            );
+            &continuation
+        } else {
+            r
+        };
+        let mut page = index.db.snapshot()?.symbols(request, c)?;
         for ((session, uri), (_, text)) in &state.overlays {
             if session == &r.session_id && state.base.get(uri) != Some(text) {
                 page.items.retain(|item| item.uri != *uri);
@@ -729,6 +775,17 @@ impl MemoryHost {
                 page.complete = false;
                 page.reason = Some("unsaved documents require overlay analysis".into());
             }
+        }
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if let Some(cursor) = &mut page.next_cursor {
+            use std::hash::{BuildHasher, RandomState};
+            let scope = index
+                .scopes
+                .entry(r.session_id.clone())
+                .or_insert_with(|| RandomState::new().hash_one(&r.session_id));
+            cursor.insert_str(0, &format!("{scope}:"));
         }
         Ok(page)
     }

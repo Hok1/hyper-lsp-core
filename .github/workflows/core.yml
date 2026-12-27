@@ -29,15 +29,15 @@ jobs:
         run: |
           foreach ($n in 10000,30000) {
             $env:SCALE_N = "$n"
-            cargo test --locked --offline -j1 --release --all-features --test manifest_scale -- --ignored --exact probe::names --nocapture | Tee-Object -FilePath names.log -Append
+            cargo test --locked --offline -j1 --release --all-features --test manifest_scale -- --ignored --exact probe::names --nocapture | Tee-Object -FilePath target/names.log -Append
             if ($LASTEXITCODE) { throw 'Name probe failed' }
           }
-          if (@(Select-String -Path names.log -Pattern '^test result: ok\. 1 passed;').Count -ne 2) { throw 'Missing run' }
+          if (@(Select-String -Path target/names.log -Pattern '^test result: ok\. 1 passed;').Count -ne 2) { throw 'Missing run' }
       - if: always() && matrix.flags == '--all-features' && github.ref == 'refs/heads/bench/core-symbol-probe'
         uses: actions/upload-artifact@v4
         with:
           name: names-windows
-          path: names.log
+          path: target/names.log
       - run: cargo test --offline --locked --workspace ${{ matrix.flags }} -- --show-output
       - if: matrix.flags == '--no-default-features'
         run: cargo test --offline --locked --workspace

@@ -185,3 +185,29 @@ fn reject_provider_pages_targeting_another_root() {
     let result = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items));
     assert!(result.items.is_empty() && result.status == Status::Error);
 }
+
+#[test]
+fn retired_workspace_cannot_deliver_a_complete_empty_search() {
+    let mut r = request();
+    r.operation = Operation::WorkspaceSymbol;
+    r.document = None;
+    r.position = None;
+    r.query = Some("absent".into());
+    let rt = shared::Runtime::new(
+        &r.workspace_id,
+        "file:///fixture/",
+        std::sync::Arc::new(Budget::new(4096)),
+    )
+    .unwrap();
+    let h = rt.session(&r.session_id).unwrap().handle();
+    let c = Cancellation::default();
+    let search = |mut r: Request| {
+        r.revision = h.revision();
+        Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, vec![]))
+    };
+    assert!(search(r.clone()).complete);
+    rt.try_revoke().unwrap();
+    let result = search(r);
+    assert_eq!(result.status, Status::Stale);
+    assert!(!result.complete);
+}

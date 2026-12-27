@@ -8,15 +8,16 @@ def patch(file,a,b):
 with (src/'lib.rs').open('a',encoding='utf8') as f:
     f.write("""
 pub mod timing {
-use std::{cell::Cell,time::Instant};
+use std::{sync::atomic::{AtomicU64,Ordering::Relaxed},time::Instant};
+static TIMES:[AtomicU64;8]=[const{AtomicU64::new(0)};8];
 thread_local!{
-static TIMES:Cell<[u64;8]>=const{Cell::new([0;8])};
+
 pub static MODE:String=std::env::var("VARIANT").unwrap();
 }
-pub fn take()->[u64;8]{TIMES.replace([0;8]).map(|n|n/1000)}
+pub fn take()->[u64;8]{std::array::from_fn(|i|TIMES[i].swap(0,Relaxed)/1000)}
 pub struct Tick(pub usize,pub Instant);
 impl Tick{pub fn new(i:usize)->Self{Self(i,Instant::now())}}
-impl Drop for Tick{fn drop(&mut self){let mut v=TIMES.get();v[self.0]+=self.1.elapsed().as_nanos() as u64;TIMES.set(v)}}
+impl Drop for Tick{fn drop(&mut self){TIMES[self.0].fetch_add(self.1.elapsed().as_nanos() as u64,Relaxed);}}
 }
 """)
 patch("shared.rs","let text = self.files.read(uri)?;", "let _t=crate::timing::Tick::new(0); let text=self.files.read(uri)?;drop(_t);")
@@ -51,3 +52,6 @@ patch("shared_elastic.rs",'match store.payload_len(&analyzer.id, uri, source) {'
     store.paired_hit();return Ok(Some(data))
 }
 match store.payload_len(&analyzer.id, uri, source) {''')
+
+patch("shared.rs",'let memory = state.store.is_none() && state.disabled.is_none();','let memory=state.disabled.is_none() && (state.store.is_none() || crate::timing::MODE.with(|x|x=="d"));')
+patch("shared.rs",'if let Some((key, source)) = admission {','if let Some((key, source)) = admission && (!missed || !crate::timing::MODE.with(|x|x=="d")) {')

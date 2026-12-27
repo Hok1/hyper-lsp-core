@@ -52,6 +52,7 @@ jobs:
           patch('measure.rs','let a=stats();','let a=stats();println!("READ {mode} {name} {phase} {n} {ms:.3} {:?} hits={} parses={} reads={} lease={}",hyper_lsp_core::timing::take(),a.hits-b.hits,rust.parses()-parses,files.1.load(Relaxed),budget.peak());')
           patch('measure.rs','rt.revoke();let denied','if mode=="memory"{rt.revoke();let denied')
           patch('measure.rs','!denied.complete);','!denied.complete);}')
+          patch('measure.rs','assert_eq!(a.hits-b.hits,223);','assert_eq!(a.hits-b.hits,if std::env::var("VARIANT").unwrap()=="d" && (n>0 || phase!="def"){0}else{223});')
           import runpy
           runpy.run_path('../../examples/read_cost/setup.py')
       - working-directory: target/app
@@ -60,10 +61,24 @@ jobs:
           if ($LASTEXITCODE){exit 1}
           cargo fetch --locked
           if ($LASTEXITCODE){exit 1}
-          foreach ($case in 'seed','memory','a','b','c','c','b','a') {
+
+          (Get-Content ../../examples/private.ps1 -TotalCount 22) | Set-Content ./counter.ps1
+          . ./counter.ps1
+          $events=cargo test -j1 --locked --offline --release --features sqlite --test manifest --no-run --message-format=json
+          if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
+          $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'manifest'}).executable
+          if (!$exe){throw 'missing test executable'}
+          foreach ($case in 'seed','memory','a','b','c','d','d','c','b','a') {
             $env:PHASE=if($case -in 'seed','memory'){$case}else{'reopen'}
             $env:VARIANT=$case
             Write-Output "VARIANT=$case"
-            cargo test -j1 --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
-            if ($LASTEXITCODE){exit 1}
+            $proc=Start-Process -FilePath $exe -ArgumentList '--exact','public_snapshot','--nocapture' -PassThru -NoNewWindow
+            $ws=0L
+            while(!$proc.HasExited){
+              $ws=[Math]::Max($ws,[long][HyperPrivate]::Sample($proc.Handle))
+              Start-Sleep -Milliseconds 10
+            }
+            $proc.WaitForExit()
+            Write-Output "WS $case $ws"
+            if ($proc.ExitCode -or !$ws){throw 'invalid sample'}
           }

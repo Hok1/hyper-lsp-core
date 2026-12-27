@@ -50,17 +50,19 @@ jobs:
             $env:CASE=$side
             $p=Start-Process -FilePath $exe -ArgumentList 'adapter::hosted::plan::scale','--exact','--nocapture' -PassThru -NoNewWindow
             $ws=0L
-            $private=0L
+            $private=0L; $coldPeak=0L
             $cpu=0
             while(!$p.HasExited){
               $p.Refresh()
               $ws=[Math]::Max($ws,$p.PeakWorkingSet64)
               $private=[Math]::Max($private,[JavaMemory]::PrivateWorkingSet($p.Handle))
+              if (!(Test-Path target/end-cold)) { $coldPeak=$private }
               $cpu=[Math]::Max([double]$cpu,[double]$p.TotalProcessorTime.TotalMilliseconds)
               Start-Sleep -Milliseconds 15
             }
             $p.WaitForExit()
-            Write-Output "MIX $side ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
+            Write-Output "MIX $side ws=$ws pws=$private cold_pws=$coldPeak cpu_ms=$cpu exit=$($p.ExitCode)"
             if ($p.ExitCode){$failures++}
           }
           if ($failures){throw 'measurement incomplete'}
+

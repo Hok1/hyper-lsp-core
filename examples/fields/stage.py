@@ -94,3 +94,13 @@ patch(p,'    let fresh=s.handle_with_files(files.clone());','''    let fresh=s.h
     let rejected=Delivery::begin(&h,&first_request,&c).finish(delivered);
     assert!(rejected.status==Status::Stale && rejected.items.is_empty() && rejected.next_cursor.is_none());
     println!("DIRECT rejected_old_generation=true rejected_old_revision=true rejected_old_page=true");''')
+s=(app/p).read_text()
+a=s.index('    for u in paths {')
+b=s.index('        } else {',a)
+patch(p,s[a:b],(base/'parallel.inc').read_text()+'\n')
+patch(p,'    model.resolve();','    });drop(paths);model.resolve();')
+patch(p,'    let mut parser=tree_sitter::Parser::new();\n    parser.set_language(&tree_sitter_java::LANGUAGE.into()).unwrap();','')
+patch(p,'drop(pool);drop(parser);','drop(pool);')
+patch(p,'    let ready=start.elapsed().as_micros();','''    let ready=start.elapsed().as_micros();
+    println!("DIRECT workers=2 ready_lease={} available_cpu={:?}",budget.peak(),std::thread::available_parallelism());
+    std::fs::write("target/end-cold",b"done").unwrap();''')

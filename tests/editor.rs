@@ -309,3 +309,83 @@ fn editor_rejects_a_format_selection_inside_a_surrogate_pair() {
     assert_eq!(bad.status, Status::Error);
     assert!(!bad.complete && bad.items.is_empty() && bad.next.is_none());
 }
+
+#[test]
+fn editor_fences_events_during_final_capability_check() {
+    use shared::{Runtime, WorkspaceFiles};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Files(AtomicUsize);
+    impl WorkspaceFiles for Files {
+        fn visit(&self, _: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            visit("file:///fixture/Caller.java")
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("original".into())
+        }
+    }
+    struct Probe<'a>(&'a (dyn Fn() + Sync));
+    impl EditorProvider for Probe<'_> {
+        fn capabilities(&self) -> Capabilities {
+            (self.0)();
+            Fake.capabilities()
+        }
+        fn query(&self, _: &Handle, _: &Query, _: &Cancellation) -> Outcome<Batch> {
+            Ok(Batch::default())
+        }
+    }
+    for (event, expected) in [
+        ("unchanged", Status::Ok),
+        ("reopen", Status::Stale),
+        ("revoke", Status::Stale),
+        ("cancel", Status::Cancelled),
+    ] {
+        let rt = Runtime::new("fixture", "file:///fixture/", Arc::new(Budget::new(4096))).unwrap();
+        let session = rt.session("S1").unwrap();
+        let files = Arc::new(Files(0.into()));
+        let h = session.handle_with_files(files.clone());
+        let c = Cancellation::default();
+        let doc = Document {
+            uri: "file:///fixture/Caller.java".into(),
+            version: 1,
+        };
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let callback = || {
+            if files.0.load(Ordering::SeqCst) != 2 || fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            match event {
+                "reopen" => {
+                    session.release(Some("S1"));
+                    let fresh = rt.session("S1").unwrap();
+                    rt.apply(&[Change::Edit {
+                        session: "S1".into(),
+                        document: doc.clone(),
+                        text: "replacement".into(),
+                    }])
+                    .unwrap();
+                    assert_eq!(fresh.read("S1", &doc.uri).unwrap().version, doc.version);
+                }
+                "revoke" => rt.try_revoke().unwrap(),
+                "cancel" => c.cancel(),
+                _ => {}
+            }
+        };
+        let provider = Probe(&callback);
+        let ed = Editor::new(&h, "S1", &|| 0, Some(&provider));
+        let q = ed.query(
+            "file",
+            Some(doc.clone()),
+            Action::Diagnostics(Scope::File),
+            1,
+        );
+        let page = ed.run(q, &c);
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(page.status, expected, "{event}, complete={}", page.complete);
+        assert_eq!(page.complete, event == "unchanged");
+        assert!(page.items.is_empty() && page.next.is_none());
+    }
+}

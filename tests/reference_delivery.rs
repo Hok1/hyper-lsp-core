@@ -374,3 +374,59 @@ fn definition_checks_the_granted_dependency_text_and_rejects_missing_paths() {
     rows[0].uri = "file:///dependency/missing".into();
     assert_eq!(run(rows).status, Status::Error);
 }
+
+#[test]
+fn legacy_final_source_failure_discards_every_navigation_result() {
+    struct FilesAtExit {
+        seen: AtomicUsize,
+        event: &'static str,
+        cancel: Cancellation,
+        rt: Runtime,
+    }
+    impl WorkspaceFiles for FilesAtExit {
+        fn visit(&self, _: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            visit(A)?;
+            visit(SOURCE)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            if uri == SOURCE && self.seen.fetch_add(1, Ordering::Relaxed) == 1 {
+                match self.event {
+                    "cancel" => self.cancel.cancel(),
+                    "revoke" => self.rt.try_revoke()?,
+                    _ => return Err(Error::Missing),
+                }
+            }
+            Ok("😀run".into())
+        }
+    }
+    for operation in [
+        Operation::Definition,
+        Operation::Implementation,
+        Operation::References,
+    ] {
+        for (event, expected) in [
+            ("cancel", Status::Cancelled),
+            ("revoke", Status::Stale),
+            ("missing", Status::Stale),
+        ] {
+            let (rt, s, mut r) = setup(operation);
+            rt.apply(&[Change::Deleted { uri: SOURCE.into() }]).unwrap();
+            r.revision = s.revision();
+            let c = Cancellation::default();
+            let files = Arc::new(FilesAtExit {
+                seen: 0.into(),
+                event,
+                cancel: c.clone(),
+                rt,
+            });
+            let h = Handle {
+                workspace: r.workspace_id.clone(),
+                host: Arc::new(Adapter(s.handle_with_files(files.clone()), None)),
+            };
+            let result = Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 1)));
+            assert_eq!(files.seen.load(Ordering::Relaxed), 2);
+            assert_eq!(result.status, expected);
+            assert!(!result.complete && result.items.is_empty() && result.next_cursor.is_none());
+        }
+    }
+}

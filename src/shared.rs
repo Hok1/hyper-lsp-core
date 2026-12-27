@@ -979,7 +979,7 @@ impl BoundFiles {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
             #[cfg(feature = "sqlite")]
-            let memory = state.store.is_none() && state.disabled.is_none();
+            let memory = state.disabled.is_none();
             #[cfg(not(feature = "sqlite"))]
             let memory = true;
             if memory {
@@ -1057,6 +1057,16 @@ impl BoundFiles {
         if let Some((key, source)) = admission {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
+            // With SQLite, retain only a verified read. A cold scan, repair or
+            // failed write must not populate the hot set or mask a disk miss.
+            #[cfg(feature = "sqlite")]
+            if missed && state.store.is_some() {
+                return Ok(AnalyzedSnapshot {
+                    snapshot,
+                    _source: Some(source_lease),
+                    facts,
+                });
+            }
             // Admission is optional. Never evict or fail a complete answer for metadata.
             let bytes = std::mem::size_of::<(Key, Slot, [u8; 32], Lease)>()
                 + key.0.capacity()

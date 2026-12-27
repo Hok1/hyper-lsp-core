@@ -179,6 +179,11 @@ fn store(
         tx.commit().unwrap();
     }
     let mut dict = vec![];
+    put(&mut dict, kinds.len() as u32);
+    for k in &kinds {
+        put(&mut dict, k.len() as u32);
+        dict.extend_from_slice(k.as_bytes())
+    }
     for word in &pool.v {
         put(&mut dict, word.len() as u32);
         dict.extend_from_slice(word.as_bytes())
@@ -209,6 +214,12 @@ fn store(
     assert_eq!(digest(&stored).unwrap(), hash);
     let mut b = stored.as_slice();
     let mut restored = Pool::default();
+    assert_eq!(get(&mut b) as usize, kinds.len());
+    for k in &kinds {
+        let len = get(&mut b) as usize;
+        assert_eq!(&b[..len], k.as_bytes());
+        b = &b[len..];
+    }
     while !b.is_empty() {
         let n = get(&mut b) as usize;
         restored

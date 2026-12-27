@@ -1,7 +1,7 @@
 name: Disposable Java direct prefix
 on:
   push:
-    branches: [bench/direct-prefix]
+    branches: [bench/java-lanes]
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Hok1/hyper-java-lsp
-          ref: 533355f3d18532ebad4e8ba15e222c1e5e8c9a9a
+          ref: d5d8027deda54daf21fea6422ad4f6034926e76d
           path: target/java
           persist-credentials: false
       - run: python -I examples/fields/stage.py
@@ -46,8 +46,8 @@ jobs:
           $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.profile.test}).executable
           if (!$exe){throw 'missing lib probe'}
           $failures=0
-          foreach ($side in 'hadoop') {
-            $env:CASE=$side
+          foreach ($side in '1','2') {
+            $env:CASE="hadoop"; $env:EXTRACT=$side; $cold=0L; $coldcpu=0
             $p=Start-Process -FilePath $exe -ArgumentList 'adapter::hosted::plan::scale','--exact','--nocapture' -PassThru -NoNewWindow
             $ws=0L
             $private=0L
@@ -57,10 +57,12 @@ jobs:
               $ws=[Math]::Max($ws,$p.PeakWorkingSet64)
               $private=[Math]::Max($private,[JavaMemory]::PrivateWorkingSet($p.Handle))
               $cpu=[Math]::Max([double]$cpu,[double]$p.TotalProcessorTime.TotalMilliseconds)
+              if (!(Test-Path "target/$side.ready")){$cold=$private;$coldcpu=$cpu}
               Start-Sleep -Milliseconds 15
             }
             $p.WaitForExit()
-            Write-Output "MIX $side ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
+            Write-Output "MIX lanes=$side cold_pws=$cold cold_cpu=$coldcpu ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
             if ($p.ExitCode){$failures++}
           }
           if ($failures){throw 'measurement incomplete'}
+

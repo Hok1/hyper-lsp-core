@@ -94,3 +94,17 @@ patch(p,'    let fresh=s.handle_with_files(files.clone());','''    let fresh=s.h
     let rejected=Delivery::begin(&h,&first_request,&c).finish(delivered);
     assert!(rejected.status==Status::Stale && rejected.items.is_empty() && rejected.next_cursor.is_none());
     println!("DIRECT rejected_old_generation=true rejected_old_revision=true rejected_old_page=true");''')
+# Use the exact Java staging/summary codec, then vary only the number of parser lanes.
+import runpy
+runpy.run_path(str(src/'scripts/direct.py'))
+s=(app/p).read_text()
+a=s.index('    for u in paths {')
+b=s.index('        } else {',a)
+patch(p,s[a:b],(base/'parallel.inc').read_text()+'\n')
+patch(p,'    model.resolve();','    });drop(paths);model.resolve();')
+patch(p,'    let mut parser=tree_sitter::Parser::new();\n    parser.set_language(&tree_sitter_java::LANGUAGE.into()).unwrap();','''    let width=std::env::var("EXTRACT").unwrap().parse::<usize>().unwrap();
+    assert!(matches!(width,1|2));
+    println!("LANES width={width} cpu={:?}",std::thread::available_parallelism());''')
+patch(p,'drop(pool);drop(parser);','drop(pool);')
+patch(p,'if !light{return;}','assert!(light);')
+patch(p,'std::env::var("EXTRACT").unwrap()=="direct"','true')

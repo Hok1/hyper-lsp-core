@@ -103,11 +103,16 @@ impl State {
         }
     }
     fn evict_one(&mut self) -> bool {
-        let Some((key, victim)) = self
+        let Some((_, key, victim)) = self
             .slots
             .iter_mut()
-            .filter(|(_, s)| s.facts.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
-            .min_by_key(|(_, s)| s.used)
+            .filter_map(|(key, slot)| {
+                let pinned = Arc::strong_count(slot.facts.as_ref()?) != 1;
+                // Prefer idle payloads. As a last resort release just the
+                // manifest entry. A reader's Arc still owns its payload lease.
+                (!pinned || slot.manifest.is_some()).then_some((pinned, key, slot))
+            })
+            .min_by_key(|(pinned, _, slot)| (*pinned, slot.used))
         else {
             return false;
         };

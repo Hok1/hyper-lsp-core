@@ -134,7 +134,7 @@ impl State {
             return budget.reserve(bytes);
         }
         loop {
-            if let Ok(lease) = budget.reserve(bytes) {
+            if let Ok(lease) = budget.reserve_spare(bytes) {
                 return Ok(lease);
             }
             if !self.evict_one() {
@@ -155,7 +155,7 @@ impl CachePeers {
         peers.push(Arc::downgrade(state));
     }
 
-    fn reclaim(&self, budget: &Budget, bytes: usize) -> Result<Lease> {
+    pub(crate) fn reclaim(&self, budget: &Budget, bytes: usize) -> Result<Lease> {
         let peers = self.0.lock().unwrap().clone();
         for peer in peers {
             let Some(peer) = peer.upgrade() else { continue };
@@ -163,7 +163,9 @@ impl CachePeers {
                 continue;
             };
             while budget.capacity() - budget.in_use() < bytes && state.evict_one() {}
-            if let Ok(lease) = budget.reserve(bytes) {
+            if budget.capacity() - budget.in_use() >= bytes
+                && let Ok(lease) = budget.reserve_spare(bytes)
+            {
                 return Ok(lease);
             }
         }
@@ -1072,7 +1074,7 @@ impl BoundFiles {
                 + key.0.capacity()
                 + key.1.capacity();
             if bytes <= rt.budget.capacity() - rt.budget.in_use()
-                && let Ok(metadata) = rt.budget.reserve(bytes)
+                && let Ok(metadata) = rt.budget.reserve_spare(bytes)
             {
                 state.clock = state.clock.wrapping_add(1);
                 let used = state.clock;

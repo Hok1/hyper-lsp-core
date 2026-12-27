@@ -61,7 +61,7 @@ impl FactWriter<'_> {
         let spare = if preferred > total {
             preferred
                 .checked_add(std::mem::size_of::<Facts>())
-                .and_then(|n| self.rt.budget.reserve(n).ok())
+                .and_then(|n| self.rt.budget.reserve_spare(n).ok())
         } else {
             None
         };
@@ -87,7 +87,7 @@ impl FactWriter<'_> {
         if slack == 0 || len > slack.saturating_mul(3) {
             return;
         }
-        let Ok(_copy) = self.rt.budget.reserve(len) else {
+        let Ok(_copy) = self.rt.budget.reserve_spare(len) else {
             return;
         };
         let mut tight = Vec::new();

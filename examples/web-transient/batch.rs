@@ -26,6 +26,15 @@ impl Drop for Tick {
         METRICS.set(a)
     }
 }
+/// Only the temporary SDK used for this experiment implements this seam.
+/// A successful guard must keep both membership and immutable inputs valid
+/// through release. Mutators must use the same authority, in the same order.
+pub trait Authority: Send + Sync {
+    fn pin(&self, uris: &[&str]) -> Result<Box<dyn Pinned + '_>>;
+}
+pub trait Pinned {}
+impl<T> Pinned for T {}
+pub static MAX_HOLD_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 struct Pending {
     uri: String,
     source: [u8; 32],
@@ -54,6 +63,9 @@ impl<'a> Batch<'a> {
             return Err(Error::Invalid);
         }
         bound.check(s)?;
+        if bound.files.authority().is_none() {
+            return Err(Error::Unavailable);
+        }
         if bound.revision != revision {
             return Err(Error::Stale);
         }
@@ -153,6 +165,15 @@ impl<'a> Batch<'a> {
         if self.rows.is_empty() {
             return Ok(());
         }
+        let _workspace = h.reserve(
+            self.rows.len()
+                * (size_of::<&str>()
+                    + size_of::<(&Analysis, &str, &[u8; 32], &[u8], [u8; 32])>() * 2
+                    + size_of::<std::fs::File>()),
+        )?;
+        let uris: Vec<&str> = self.rows.iter().map(|row| row.uri.as_str()).collect();
+        let start = Instant::now();
+        let guard = h.files.authority().ok_or(Error::Denied)?.pin(&uris)?;
         {
             let _timer = Tick::new(4);
             for row in &self.rows {
@@ -168,7 +189,7 @@ impl<'a> Batch<'a> {
         }
         h.check(&session.id)?;
         {
-            let mut state = session.rt.state.lock().unwrap();
+            let mut state = session.rt.state.try_lock().map_err(|_| Error::Conflict)?;
             h.validate(&state, self.c)?;
             if !state
                 .analyzers
@@ -182,8 +203,18 @@ impl<'a> Batch<'a> {
                 .rows
                 .iter()
                 .map(|p| (&self.id, p.uri.as_str(), &p.source, p.facts.as_slice()));
-            store.save_rows(rows, self.c)?;
+            if let Err(e) = store.save_rows(rows, self.c) {
+                if e != Error::Cancelled {
+                    store.record(e);
+                }
+                return Err(e);
+            }
         }
+        drop(guard);
+        MAX_HOLD_US.fetch_max(
+            start.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.rows.clear();
         h.check(&session.id)?;
         if self.c.cancelled() {

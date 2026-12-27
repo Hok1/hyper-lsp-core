@@ -27,6 +27,7 @@ shutil.copyfile(base/'batch.rs',sdk/'src/shared/probe.rs')
 sig="fn probe<'a>(&'a self,id:&crate::shared::Analysis,s:&str,rev:u64,c:&'a crate::Cancellation,width:usize)->crate::Result<crate::shared::probe::Batch<'a>>"
 patch(sdk/'src/host.rs',('pub trait HostServices: Send + Sync {','pub trait HostServices: Send + Sync {\n'+sig+'{let _=(id,s,rev,c,width);Err(Error::Unavailable)}'))
 patch(sdk/'src/shared.rs',
+ ('pub trait WorkspaceFiles: Send + Sync {','pub trait WorkspaceFiles: Send + Sync { fn authority(&self)->Option<&dyn probe::Authority>{None}'),
  ('impl HostServices for BoundFiles {','pub mod probe;\nimpl HostServices for BoundFiles {\n'+sig+'{probe::Batch::start(self,id,s,rev,c,width)}'),
  ('_retain: bool,','_retain: bool, stage: Option<&mut Option<[u8;32]>>,'),
  ('self.transient(id, uri, c, retain)?','self.transient(id, uri, c, retain,None)?'),
@@ -56,7 +57,11 @@ patch(app/'src/provider.rs',
         let width=hyper_lsp_core::shared::probe::WIDTH.get();
         let mut probe=if width==0 {None}else{
             let binding=self.shared.as_ref().ok_or(Status::Error)?;
-            Some(h.probe(&binding.spec,&r.session_id,r.revision,c,width).map_err(shared_web::Binding::fact_error)?)
+            match h.probe(&binding.spec,&r.session_id,r.revision,c,width) {
+                Ok(batch)=>Some(batch),
+                Err(Error::Unavailable)=>None,
+                Err(e)=>return Err(shared_web::Binding::fact_error(e)),
+            }
         };'''),
  ('match b.file(h, &r.session_id, uri, c, true) {','''let projected=if let Some(batch)=probe.as_mut(){
                     let data=batch.read(uri,&snap)?;

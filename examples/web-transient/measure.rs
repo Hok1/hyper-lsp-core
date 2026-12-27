@@ -24,7 +24,27 @@ struct Files {
     changed: bool,
     reads: AtomicUsize,
 }
+impl probe::Authority for Files {
+    fn pin(&self, uris: &[&str]) -> Result<Box<dyn probe::Pinned + '_>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut guards = Vec::with_capacity(uris.len());
+        for uri in uris {
+            let path = self.paths.get(*uri).ok_or(Error::Denied)?;
+            guards.push(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(path)
+                    .map_err(|_| Error::Conflict)?,
+            );
+        }
+        Ok(Box::new(guards))
+    }
+}
 impl WorkspaceFiles for Files {
+    fn authority(&self) -> Option<&dyn probe::Authority> {
+        Some(self)
+    }
     fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
         for uri in self.paths.keys() {
             if c.cancelled() {
@@ -105,6 +125,7 @@ fn web() {
                         let old = rt.cache_stats().unwrap_or_default();
                         files.reads.store(0, Relaxed);
                         probe::take();
+                        probe::MAX_HOLD_US.store(0, Relaxed);
                         let start = Instant::now();
                         let mut pages = 0;
                         let mut rows = vec![];
@@ -162,12 +183,15 @@ fn web() {
                             "cold" | "edit" => 1,
                             _ => 0,
                         };
+                        if phase == "edit" {
+                            assert_eq!(parsed, 1);
+                        }
                         assert_eq!(writes, expected);
                         assert_eq!(stats.last_error, None);
                         assert_eq!(metrics[7], expected.div_ceil(width.max(1) as u64));
                         println!(
                             "WEB {}",
-                            json!({"trial":trial,"single":single,"width":width,"phase":phase,"limit":limit,"elapsed_us":us,"commit_us":metrics[0],"save_us":metrics[1],"lookup_us":metrics[2],"analyze_us":metrics[3],"recheck_us":metrics[4],"read_us":metrics[5],"decode_us":metrics[6],"commits":metrics[7],"reads":files.reads.load(Relaxed),"parses":parsed,"hits":stats.hits-old.hits,"writes":writes,"db":stats.database_bytes,"peak":budget.peak(),"pages":pages,"count":rows.len(),"exact":exact})
+                            json!({"trial":trial,"single":single,"width":width,"phase":phase,"limit":limit,"pin_us":probe::MAX_HOLD_US.load(Relaxed),"elapsed_us":us,"commit_us":metrics[0],"save_us":metrics[1],"lookup_us":metrics[2],"analyze_us":metrics[3],"recheck_us":metrics[4],"read_us":metrics[5],"decode_us":metrics[6],"commits":metrics[7],"reads":files.reads.load(Relaxed),"parses":parsed,"hits":stats.hits-old.hits,"writes":writes,"db":stats.database_bytes,"peak":budget.peak(),"pages":pages,"count":rows.len(),"exact":exact})
                         );
                     }
                     p.release(&h, None, "done");
@@ -217,7 +241,16 @@ struct Race {
     trigger: AtomicUsize,
     cancel: Cancellation,
 }
+// Synthetic authority only: mutations in this fixture occur synchronously on read.
+impl probe::Authority for Race {
+    fn pin(&self, _: &[&str]) -> Result<Box<dyn probe::Pinned + '_>> {
+        Ok(Box::new(()))
+    }
+}
 impl WorkspaceFiles for Race {
+    fn authority(&self) -> Option<&dyn probe::Authority> {
+        Some(self)
+    }
     fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
         f("file:///frontend/0")
     }

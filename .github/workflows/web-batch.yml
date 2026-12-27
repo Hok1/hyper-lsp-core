@@ -1,7 +1,7 @@
 name: Isolated authorized Web batch
 on:
   push:
-    branches: [bench/commit-boundary]
+    branches: [bench/guard-study]
 permissions:
   contents: read
 jobs:

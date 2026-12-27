@@ -1,0 +1,43 @@
+name: Isolated authorized Web batch
+on:
+  push:
+    branches: [bench/web-transient]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-web-lsp
+          ref: a25b080f455e61821d0ed9a8810a65df7cf770d5
+          path: target/web
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: yangzongzhuan/RuoYi-Vue3
+          ref: 2bdbc4b845194759001237fe0a0472509a057e52
+          path: target/frontend
+          persist-credentials: false
+      - name: Generate isolated experiment only
+        run: |
+          python -I examples/web-transient/stage.py
+          if ($LASTEXITCODE) { throw 'Patch mismatch' }
+          Get-FileHash target/inputs.txt
+          git -C target/web diff --exit-code
+          git -C target/frontend diff --exit-code
+      - working-directory: target/app
+        run: cargo fetch --locked
+      - name: Release Web provider comparison
+        working-directory: target/app
+        run: |
+          cargo test --release -j1 --offline --locked --features persistent --test measure -- --nocapture --test-threads=1 | Tee-Object -FilePath ../measure.log
+          if ($LASTEXITCODE -or !(Select-String -Path ../measure.log -Quiet -Pattern '^test result: ok\. 3 passed;')) { throw 'Missing or failed tests' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-batch-measure
+          path: target/measure.log

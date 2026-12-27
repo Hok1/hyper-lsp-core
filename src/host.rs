@@ -113,9 +113,25 @@ impl Budget {
         }
     }
     pub fn reserve(&self, bytes: usize) -> Result<Lease> {
+        self.allocate(bytes, true)
+    }
+    // Optional cache growth and the eviction loop must not initiate reclamation.
+    pub(crate) fn reserve_spare(&self, bytes: usize) -> Result<Lease> {
+        self.allocate(bytes, false)
+    }
+    fn allocate(&self, bytes: usize, reclaim: bool) -> Result<Lease> {
         let mut left = self.available.load(Ordering::Acquire);
         loop {
             let Some(next) = left.checked_sub(bytes) else {
+                // Host source buffers and new SQLite connections share this
+                // budget too. Never wait for a busy workspace or evict on an
+                // impossible request.
+                if reclaim
+                    && bytes <= self.capacity
+                    && let Ok(lease) = self.peers.reclaim(self, bytes)
+                {
+                    return Ok(lease);
+                }
                 self.denials.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::BudgetExceeded);
             };

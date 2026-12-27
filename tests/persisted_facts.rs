@@ -1786,3 +1786,171 @@ fn completed_streams_leave_room_for_later_batch_members() {
         assert_eq!(budget.in_use(), 0);
     }
 }
+
+#[test]
+fn warmed_joint_read_reuses_only_verified_disk_facts_and_rechecks_authority() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+    let id = key("warm");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, id.clone(), &calls);
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let base = budget.in_use();
+    let files = Arc::new(Counted::default());
+    let h = s.handle_with_files(files.clone());
+    let uri = "file:///fixture/000.rs";
+    let read = || h.read_with_facts("s", &id, uri, &c);
+    drop(read().unwrap());
+    assert_eq!(budget.in_use(), base, "a miss is not a verified disk hit");
+    let first = read().unwrap();
+    let weak = Arc::downgrade(&first.facts);
+    drop(first);
+    let hot = read().unwrap();
+    assert_eq!(files.reads.load(Ordering::Relaxed), 3);
+    let stats = rt.cache_stats().unwrap();
+    println!(
+        "HOT disk_hits={} writes={} lease={} calls={}",
+        stats.hits,
+        stats.writes,
+        budget.in_use(),
+        calls.load(Ordering::Relaxed)
+    );
+    assert_eq!((stats.hits, stats.writes), (1, 1));
+    assert!(std::sync::Weak::ptr_eq(&weak, &Arc::downgrade(&hot.facts)));
+    files.deny.store(true, Ordering::Relaxed);
+    assert!(matches!(read(), Err(Error::Denied)));
+    files.deny.store(false, Ordering::Relaxed);
+    assert_eq!(files.reads.load(Ordering::Relaxed), 4);
+    let stop = Cancellation::default();
+    stop.cancel();
+    assert!(matches!(
+        h.read_with_facts("s", &id, uri, &stop),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(files.reads.load(Ordering::Relaxed), 4);
+    drop(hot);
+    let pressure = h.reserve(2_000_000 - base).unwrap();
+    assert!(weak.upgrade().is_none());
+    drop(pressure);
+    drop(read().unwrap());
+    assert_eq!(rt.cache_stats().unwrap().hits, 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    rt.invalidate(&id, &[uri]).unwrap();
+    assert!(matches!(read(), Err(Error::Stale)));
+    let h = s.handle_with_files(files);
+    drop(h.read_with_facts("s", &id, uri, &c).unwrap());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    drop(h.read_with_facts("s", &id, uri, &c).unwrap());
+    assert!(budget.in_use() > base);
+    rt.try_revoke().unwrap();
+    assert!(h.read_with_facts("s", &id, uri, &c).is_err());
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn disk_hit_never_masks_same_length_edit_or_new_draft() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+    let id = key("joint");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, id.clone(), &calls);
+    let c = Cancellation::default();
+    let base = budget.in_use();
+    let a = rt.session("a").unwrap();
+    let b = rt.session("b").unwrap();
+    let disk = Arc::new(Source("alpha"));
+    let old = a.handle_with_files(disk.clone());
+    for _ in 0..2 {
+        drop(old.read_with_facts("a", &id, X, &c).unwrap());
+    }
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: Document {
+            uri: X.into(),
+            version: 2,
+        },
+        text: "draft".into(),
+    }])
+    .unwrap();
+    assert!(matches!(
+        old.read_with_facts("a", &id, X, &c),
+        Err(Error::Stale)
+    ));
+    let current = a.handle_with_files(disk.clone());
+    assert!(
+        current
+            .read_with_facts("a", &id, X, &c)
+            .unwrap()
+            .facts
+            .as_slice()
+            .ends_with(b"draft")
+    );
+    let clean = b.handle_with_files(disk);
+    assert!(
+        clean
+            .read_with_facts("b", &id, X, &c)
+            .unwrap()
+            .facts
+            .as_slice()
+            .ends_with(b"alpha")
+    );
+    let changed = b.handle_with_files(Arc::new(Source("bravo")));
+    assert!(
+        changed
+            .read_with_facts("b", &id, X, &c)
+            .unwrap()
+            .facts
+            .as_slice()
+            .ends_with(b"bravo")
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    drop(changed.read_with_facts("b", &id, X, &c).unwrap());
+    a.release(None);
+    b.release(None);
+    assert_eq!(budget.in_use(), base);
+}
+
+#[test]
+fn idle_verified_hits_yield_to_other_worktrees_and_direct_host_reservations() {
+    let first = CacheDir::new();
+    let second = CacheDir::new();
+    let budget = Arc::new(Budget::new(1_048_576));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &first.0, DISK).unwrap();
+    let open = || Runtime::open_cached("W1/tree2/grant2", ROOT, budget.clone(), &second.0, DISK);
+    let id = key("joint");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, id.clone(), &calls);
+    let h = rt
+        .session("s")
+        .unwrap()
+        .handle_with_files(Arc::new(Source("alpha")));
+    let read = || {
+        h.read_with_facts("s", &id, X, &Cancellation::default())
+            .unwrap()
+    };
+    let connection = rt.cache_stats().unwrap().reserved_bytes;
+    assert_eq!(connection * 2, 1_048_576);
+    drop(read());
+    drop(read());
+    assert!(budget.in_use() > connection);
+    let other = open().expect("idle cache must yield to another SQLite connection");
+    assert_eq!(budget.in_use(), connection * 2);
+    drop(other);
+    drop(read());
+    let work = budget
+        .reserve(connection)
+        .expect("host allocation must reclaim idle facts");
+    drop(work);
+    let pinned = read();
+    assert!(matches!(open(), Err(Error::BudgetExceeded)));
+    assert!(pinned.facts.as_slice().ends_with(b"alpha"));
+    drop(pinned);
+    drop(open().unwrap());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(h);
+    drop(rt);
+    assert_eq!(budget.in_use(), 0);
+}

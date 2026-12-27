@@ -53,3 +53,9 @@ Core retains only leased opaque facts and charged slot metadata in the existing 
 The facts-only file_facts call keeps its nonresident one-shot lifetime. SQLite and its persistence semantics are unchanged. No new API, feature or schema is required.
 
 Run cargo test --locked --offline -j1 --test manifest joint_ -- --nocapture on Windows. Repeat with --all-features before --test. The 222-file two-pass fixture uses synthetic data and does not measure a language provider.
+
+## Windows SQLite joint reads
+
+After a successful SQLite lookup, a nonresident `read_with_facts` may retain the verified opaque payload and charged key in the same evictable slots as memory-only sessions. It never retains the source. The next joint read reauthorizes through the host and hashes the current text before checking that slot. A memory hit does not increment SQLite `CacheStats.hits`. This counter describes actual database reads. Cold misses, repairs and failed writes do not admit a payload. The facts-only path remains one-shot.
+
+The existing shared budget and eviction rules apply. Hot entries can raise working set while active. Release caller references promptly. Explicit invalidation, edits, session replacement and grant revocation still require the host lifecycle described above. A memory answer does not certify disk integrity or persistence. Use `facts_batch` for durable accounting.

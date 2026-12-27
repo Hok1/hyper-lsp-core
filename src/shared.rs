@@ -134,7 +134,7 @@ impl State {
             return budget.reserve(bytes);
         }
         loop {
-            if let Ok(lease) = budget.reserve(bytes) {
+            if let Ok(lease) = budget.reserve_spare(bytes) {
                 return Ok(lease);
             }
             if !self.evict_one() {
@@ -155,7 +155,7 @@ impl CachePeers {
         peers.push(Arc::downgrade(state));
     }
 
-    fn reclaim(&self, budget: &Budget, bytes: usize) -> Result<Lease> {
+    pub(crate) fn reclaim(&self, budget: &Budget, bytes: usize) -> Result<Lease> {
         let peers = self.0.lock().unwrap().clone();
         for peer in peers {
             let Some(peer) = peer.upgrade() else { continue };
@@ -163,7 +163,9 @@ impl CachePeers {
                 continue;
             };
             while budget.capacity() - budget.in_use() < bytes && state.evict_one() {}
-            if let Ok(lease) = budget.reserve(bytes) {
+            if budget.capacity() - budget.in_use() >= bytes
+                && let Ok(lease) = budget.reserve_spare(bytes)
+            {
                 return Ok(lease);
             }
         }
@@ -979,7 +981,7 @@ impl BoundFiles {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
             #[cfg(feature = "sqlite")]
-            let memory = state.store.is_none() && state.disabled.is_none();
+            let memory = state.disabled.is_none();
             #[cfg(not(feature = "sqlite"))]
             let memory = true;
             if memory {
@@ -1057,12 +1059,22 @@ impl BoundFiles {
         if let Some((key, source)) = admission {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
+            // With SQLite, retain only a verified read. A cold scan, repair or
+            // failed write must not populate the hot set or mask a disk miss.
+            #[cfg(feature = "sqlite")]
+            if missed && state.store.is_some() {
+                return Ok(AnalyzedSnapshot {
+                    snapshot,
+                    _source: Some(source_lease),
+                    facts,
+                });
+            }
             // Admission is optional. Never evict or fail a complete answer for metadata.
             let bytes = std::mem::size_of::<(Key, Slot, [u8; 32], Lease)>()
                 + key.0.capacity()
                 + key.1.capacity();
             if bytes <= rt.budget.capacity() - rt.budget.in_use()
-                && let Ok(metadata) = rt.budget.reserve(bytes)
+                && let Ok(metadata) = rt.budget.reserve_spare(bytes)
             {
                 state.clock = state.clock.wrapping_add(1);
                 let used = state.clock;

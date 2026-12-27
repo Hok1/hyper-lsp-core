@@ -1,0 +1,45 @@
+name: Reversible v11 SQLite page layout
+on:
+  push:
+    branches: [bench/v11-layout]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: 78983391a6cfd71b030fcd70462bb69b04f3703b
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - run: cargo fetch --locked
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          repository: apache/hadoop
+          ref: 4d7825309348956336b8f06a08322b78422849b1
+          path: target/real/hadoop
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            **/*.java
+            **/*.xml
+            **/application*.properties
+            **/application*.yml
+            **/application*.yaml
+      - run: python -I scripts/scale_sources.py hadoop
+      - name: Stream authorized v11 rows through isolated reversible capacity test
+        shell: pwsh
+        run: |
+          Copy-Item scripts/mixed.inc tests/mixed.rs
+          $events=cargo test --release --locked --offline -j1 --features persistent --test mixed --no-run --message-format=json
+          if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
+          $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'mixed'}).executable
+          if (!$exe) {throw 'missing binary'}
+          $env:CASE='hadoop'
+          python -I core/examples/layout.py $exe

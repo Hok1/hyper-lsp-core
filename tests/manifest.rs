@@ -491,3 +491,34 @@ fn joint_memory_scan_returns_every_row_even_when_admission_cannot_fit() {
         assert_eq!(budget.in_use(), 0);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn pinned_joint_result_does_not_pin_optional_cache_metadata() {
+    let budget = Arc::new(Budget::new(600));
+    let rt = Runtime::new("tree", "file:///w/", budget.clone()).unwrap();
+    let id = Analysis {
+        provider: "demo".into(),
+        version: 1,
+        config: "a".into(),
+    };
+    rt.install(id.clone(), 512, |uri, _, _| Ok(uri.as_bytes().to_vec()))
+        .unwrap();
+    let s = rt.session("s").unwrap();
+    let h = s.handle_with_files(Arc::new(Files));
+    let c = Cancellation::default();
+    let first = h.read_with_facts("s", &id, "file:///w/00000", &c).unwrap();
+    let second = h.read_with_facts("s", &id, "file:///w/00001", &c).unwrap();
+    assert_eq!(first.facts.as_slice(), b"file:///w/00000");
+    assert_eq!(second.facts.as_slice(), b"file:///w/00001");
+    h.release(Some("s"));
+    assert!(budget.in_use() >= 2 * (15 + 4));
+    assert!(budget.peak() <= 600);
+    println!(
+        "joint pinned peak={} after_detach={}",
+        budget.peak(),
+        budget.in_use()
+    );
+    drop((first, second));
+    assert_eq!(budget.in_use(), 0);
+}

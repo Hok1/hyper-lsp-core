@@ -1175,7 +1175,10 @@ impl HostServices for BoundFiles {
         let snapshot = if draft {
             self.session.read(session, uri)?
         } else {
-            let text = self.files.read(uri)?;
+            let read = self.files.read(uri);
+            self.validate(&rt.state.lock().unwrap(), c)?;
+            self.check(session)?;
+            let text = read?;
             match self.session.read(session, uri) {
                 Ok(saved) if saved.text != text => return Err(Error::Stale),
                 Ok(saved) => saved,

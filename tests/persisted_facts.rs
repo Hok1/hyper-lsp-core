@@ -1089,6 +1089,19 @@ fn lookup_only_checks_authority_and_releases_each_page() {
     let h = a.handle_with_files(files.clone());
     let other = b.handle_with_files(files.clone());
     let last = format!("{ROOT}049.rs");
+    assert!(matches!(
+        a.handle().read_cached_facts("a", &p, &last, &c),
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        h.read_cached_facts("b", &p, &last, &c),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        h.read_cached_facts("a", &key("other"), &last, &c),
+        Err(Error::Denied)
+    ));
+    assert_eq!(files.reads.load(Ordering::Relaxed), 0);
     drop(h.file_facts("a", &p, &last, &c).unwrap());
     let base = budget.in_use();
     for i in 0..50 {
@@ -1155,13 +1168,16 @@ fn lookup_only_checks_authority_and_releases_each_page() {
 }
 #[test]
 fn lookup_only_rejects_a_change_inside_the_manifest_read() {
-    struct Changing(Box<dyn Fn() + Send + Sync>);
+    struct Changing(Box<dyn Fn() + Send + Sync>, bool);
     impl WorkspaceFiles for Changing {
         fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
             f(X)
         }
         fn read(&self, _: &str) -> Result<Arc<str>> {
             (self.0)();
+            if self.1 {
+                return Err(Error::Unavailable);
+            }
             Ok("alpha".into())
         }
     }
@@ -1179,16 +1195,19 @@ fn lookup_only_rejects_a_change_inside_the_manifest_read() {
         changed.read_cached_facts("s", &p, X, &c),
         Err(Error::Stale)
     ));
-    for action in ["cancel", "invalidate", "revoke"] {
+    for action in ["cancel", "invalidate", "failed_read", "revoke"] {
         let c = Cancellation::default();
         let token = c.clone();
         let owner = rt.clone();
         let id = p.clone();
-        let h = s.handle_with_files(Arc::new(Changing(Box::new(move || match action {
-            "cancel" => token.cancel(),
-            "invalidate" => owner.invalidate(&id, &[X]).unwrap(),
-            _ => owner.try_revoke().unwrap(),
-        }))));
+        let h = s.handle_with_files(Arc::new(Changing(
+            Box::new(move || match action {
+                "cancel" | "failed_read" => token.cancel(),
+                "invalidate" => owner.invalidate(&id, &[X]).unwrap(),
+                _ => owner.try_revoke().unwrap(),
+            }),
+            action == "failed_read" || action == "revoke",
+        )));
         assert!(matches!(
             h.read_cached_facts("s", &p, X, &c),
             Err(Error::Cancelled | Error::Stale | Error::Denied)

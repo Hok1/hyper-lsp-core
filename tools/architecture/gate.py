@@ -74,6 +74,25 @@ def check_specs(specs):
         seen.add(spec["rule"])
     require(seen, "empty registry")
 
+def matrix(cases):
+    """Require all safety controls for each provider submitted to the CLI."""
+    for language in {v["language"] for v in cases.values()}:
+        suite = [v for v in cases.values() if v["language"] == language]
+        for stage in ("ready", "repeat", "reopened"):
+            pairs = {}
+            for case in suite:
+                if case["stage"] == stage and "pair" in case:
+                    unrelated = case["inventory"] - len(set(case["required"]))
+                    pairs.setdefault(case["pair"], set()).add(unrelated)
+            require(any({100, 10000} <= sizes for sizes in pairs.values()), "missing paired " + stage)
+        for stage, key, required in [
+            ("incremental", "reason", {"same_length","add","delete","rename","draft"}),
+            ("uncertain", "reason", {"lost","overflow","restart","root","reauthorized","unknown"}),
+            ("rejected", "status", {"Denied","Cancelled","Stale"}),
+        ]:
+            missing = required - {v[key] for v in suite if v["stage"] == stage}
+            require(not missing, f"{language} missing {stage}: {missing}")
+
 def run(cases, records):
     pending = dict(cases)
     require(pending, "missing fixture")
@@ -93,4 +112,6 @@ def run(cases, records):
 
 if __name__ == "__main__":
     with open(sys.argv[1], encoding="utf8") as truth, open(sys.argv[2], encoding="utf8") as trace:
-        run(json.load(truth), (json.loads(line) for line in trace))
+        cases = json.load(truth)
+        matrix(cases)
+        run(cases, (json.loads(line) for line in trace))

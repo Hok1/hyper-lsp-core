@@ -1,7 +1,50 @@
 [
-  {"rule":"managed-soft","scope":"index::trim_idle_caches","unit":"1,000,000,000 bytes","basis":"approved 09:18 second review","effect":"reclaim eligible idle stores, never deny an active store","boundary":"soft_target_never_rejects_live_worktrees_or_removes_user_files"},
-  {"rule":"stdio-frame","scope":"protocol/incoming","unit":"8192 header bytes; 1 MiB queue estimate","basis":"framing safety and physical pressure, no body limit","effect":"malformed header fails; expensive frames wait for worker","boundary":"malformed_frames_cannot_reach_the_dispatcher"},
-  {"rule":"stdio-pages","scope":"standard location and symbol arrays","unit":"1..200 items per H1 page","basis":"H1 and approved 08:59","effect":"consume continuation to completion, no total ceiling","boundary":"tests/stdio_pages.rs"},
-  {"rule":"managed-free","scope":"host open_managed reserve","unit":"3 GiB on D:","basis":"explicit local low-space requirement","effect":"transaction admission failure, never count rejected rows as ready","boundary":"src/index/store/space.rs"},
-  {"rule":"legacy-project","scope":"explicit bounded open_cached only","unit":"bytes, supplied allowance divided by three","basis":"legacy SDK compatibility, excluded from Desktop managed policy","effect":"write failure at fixed cap for opt-in bounded clients","boundary":"tests/persisted_facts.rs"}
+  {
+    "rule": "managed-soft",
+    "scope": "index::trim_idle_caches",
+    "unit": "1,000,000,000 bytes",
+    "basis": "approved 09:18 second review",
+    "effect": "reclaim eligible idle stores, never deny an active store",
+    "boundary": "soft_target_never_rejects_live_worktrees_or_removes_user_files"
+  },
+  {
+    "rule": "stdio-frame",
+    "scope": "protocol/incoming",
+    "unit": "8192 header bytes; 1 MiB queue estimate",
+    "basis": "framing safety and physical pressure, no body limit",
+    "effect": "malformed header fails; expensive frames wait for worker",
+    "boundary": "malformed_frames_cannot_reach_the_dispatcher"
+  },
+  {
+    "rule": "stdio-pages",
+    "scope": "standard location and symbol arrays",
+    "unit": "1..200 items per H1 page",
+    "basis": "H1 and approved 08:59",
+    "effect": "consume continuation to completion, no total ceiling",
+    "boundary": "tests/stdio_pages.rs"
+  },
+  {
+    "rule": "managed-free",
+    "scope": "host open_managed reserve",
+    "unit": "3 GiB on D:",
+    "basis": "explicit local low-space requirement",
+    "effect": "transaction admission failure, never count rejected rows as ready",
+    "boundary": "src/index/store/space.rs"
+  },
+  {
+    "rule": "legacy-project",
+    "scope": "explicit bounded open_cached only",
+    "unit": "bytes, supplied allowance divided by three",
+    "basis": "legacy SDK compatibility, excluded from Desktop managed policy",
+    "effect": "write failure at fixed cap for opt-in bounded clients",
+    "boundary": "tests/persisted_facts.rs"
+  },
+  {
+    "rule": "saved-batch",
+    "scope": "Session::facts_batch",
+    "unit": "1–32 distinct saved views per transaction",
+    "basis": "bounded atomic SQLite publication",
+    "effect": "invalid batch rejected; continue in more batches, never truncate inventory",
+    "boundary": "q106_saved_batch_boundaries_including_hot_duplicates"
+  }
 ]

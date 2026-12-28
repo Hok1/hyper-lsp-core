@@ -1,5 +1,9 @@
 # 共同验收与发布清单
 
+## 共享架构门禁
+
+按[就绪查询契约](ready-contract.md)运行共享反例、语义调用检查和真实 SQLite 夹具。产品规则登记在[唯一规则表](product-rules.json)。真实语言与 Desktop 仍须分别提交实际观测。
+
 ## 统一测试方法
 
 本期四个新仓为 Core、Java、Web、Rust，另有 AAW Desktop。Python 仅准备文档，不进入任何本期依赖、安装包或阻塞性 CI。各 Agent 在自己的 CI 生成机器可读报告，Desktop 负责跨仓组合验证。

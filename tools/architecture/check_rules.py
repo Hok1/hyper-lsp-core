@@ -30,8 +30,8 @@ def check(base):
             path=line[6:]
         elif line.startswith("-") and not line.startswith("---"):
             removed.update((path,s) for s in risky([line[1:]]))
-    approved={(s["path"],s["statement"]) for s in registry if "statement" in s}
-    missing=set(added-removed)-approved
+    approved=Counter((s["path"],s["statement"]) for s in registry if "statement" in s)
+    missing=added-removed-approved
     require(not missing,f"Review new product rules in docs/product-rules.json: {sorted(missing)}")
 
 if __name__=="__main__":

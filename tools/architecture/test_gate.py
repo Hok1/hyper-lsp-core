@@ -1,7 +1,7 @@
 """Executable contract tests, no language runtime or private source required."""
 
 import unittest
-from gate import verify, lint, check_specs, run
+from gate import verify, lint, check_specs, run, matrix
 
 def control():
     return dict(stage="ready", language="java", inventory=12509,
@@ -75,6 +75,25 @@ class Architecture(unittest.TestCase):
             verify(dict(big,reads=[],source_bytes=0,stage="uncertain",reason="overflow",
                         trusted=False,hashed=[],loaded=[],hits=0),["tail#1"])
 
+    def test_incomplete_suites_fail(self):
+        for language in ("java","rust","web"):
+            cases={}
+            for stage in ("ready","repeat","reopened"):
+                for n in [100,10000]:
+                    cases[stage+str(n)] = dict(control(),language=language,stage=stage,
+                                               inventory=n+2,pair=stage)
+            with self.assertRaises(ValueError):
+                matrix(cases)
+            for stage, reasons in [("incremental",["same_length","add","delete","rename","draft"]),
+                    ("uncertain",["lost","overflow","restart","root","reauthorized","unknown"]),
+                    ("rejected",["Denied","Cancelled","Stale"])]:
+                for reason in reasons:
+                    cases[reason]=dict(control(),language=language,stage=stage,reason=reason,status=reason)
+            matrix(cases)
+            del cases["overflow"]
+            with self.assertRaises(ValueError):
+                matrix(cases)
+
     def test_injected_spec_and_typed_lint(self):
         from check_rules import risky
         for line in ["for i in 0..16 {","if rows.len()>200usize {","const MAX_ROWS: usize = 3200;", "if rows.len()>3200 {", "q.take(16)",
@@ -90,4 +109,3 @@ class Architecture(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
-

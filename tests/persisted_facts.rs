@@ -2482,3 +2482,59 @@ fn incomplete_projection_never_publishes_and_no_keys_differs_from_empty() {
     );
     assert_eq!(rt.cache_stats().unwrap().writes, 2);
 }
+
+#[test]
+fn inline_segments_preserve_tail_and_expire_only_the_replaced_file() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("p");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into(), text.into()])?;
+        out.append(b"facts")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let paths: Vec<_> = (0..65).map(|i| format!("{ROOT}file{i}")).collect();
+    for batch in paths.chunks(32) {
+        rt.apply(&batch.iter().map(|u| save(u, "same")).collect::<Vec<_>>())
+            .unwrap();
+        let views = batch
+            .iter()
+            .map(|u| s.view(&id, u).unwrap())
+            .collect::<Vec<_>>();
+        s.facts_batch_parallel(&views, &c, 4).unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    let hits = || {
+        db.query_row(
+            "SELECT count(*),count(DISTINCT segment) FROM candidate_lookup WHERE k='same'",
+            [],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(hits(), (65, 3));
+    rt.apply(&[save(&paths[31], "changed")]).unwrap();
+    s.facts_batch(&[s.view(&id, &paths[31]).unwrap()], &c)
+        .unwrap();
+    assert_eq!(hits(), (64, 3));
+    assert_eq!(
+        db.query_row(
+            "SELECT uri FROM candidate_doc JOIN candidate_lookup USING(id) WHERE k='changed'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        paths[31]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT k FROM candidate_doc JOIN candidate_lookup USING(id) WHERE uri=?",
+            [&paths[64]],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "same"
+    );
+}

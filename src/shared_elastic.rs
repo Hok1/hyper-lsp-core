@@ -25,6 +25,11 @@ pub struct FactWriter<'a> {
     failure: Option<Error>,
 }
 impl FactWriter<'_> {
+    /// True only during a new extraction for an authorized saved batch.
+    /// Ordinary on-demand reads and drafts need no candidate allocation.
+    pub fn wants_candidate_keys(&self) -> bool {
+        self.projection.is_some()
+    }
     /// Submit the provider's complete file-local candidate keys once while
     /// the parsed tree is live. Only durable saved batches collect keys.
     /// Missing projection is unknown, distinct from a proven empty set.

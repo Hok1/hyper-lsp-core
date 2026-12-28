@@ -158,3 +158,63 @@ fn elastic_retry_after_join_keeps_recursive_call_guard() {
     assert!(budget.peak() <= 4_000_000);
     assert_eq!(rt.cache_stats().unwrap().writes, 2);
 }
+
+#[test]
+fn pressure_releases_later_successes_before_retrying_in_input_order() {
+    for lanes in [1, 2] {
+        let dir = CacheDir::new();
+        let budget = Arc::new(Budget::new(5_000_000));
+        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 12_000_000).unwrap();
+        let id = key("suffix");
+        let s = Arc::new(rt.session("a").unwrap());
+        let weak = Arc::downgrade(&s);
+        let other = id.clone();
+        let gate = (Mutex::new(0), Condvar::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = calls.clone();
+        rt.install_elastic(id.clone(), move |uri, _, c, out| {
+            let initial = attempts.fetch_add(1, Ordering::SeqCst) < 2;
+            if lanes == 2 && initial {
+                let mut count = gate.0.lock().unwrap();
+                *count += 1;
+                gate.1.notify_all();
+                let (count, _) = gate
+                    .1
+                    .wait_timeout_while(count, Duration::from_secs(4), |n| *n < 2)
+                    .unwrap();
+                assert_eq!(*count, 2);
+                drop(count);
+                if uri == X {
+                    let session = weak.upgrade().unwrap();
+                    let peer = session.view(&other, Y)?;
+                    assert!(matches!(session.facts(&peer, c), Err(Error::Conflict)));
+                }
+            }
+            if uri == X {
+                let _scratch = out.scratch(4_000_000)?;
+                out.append(b"x")
+            } else {
+                out.reserve_output(1_000_000)?;
+                for _ in 0..1000 {
+                    out.append(&[1; 1000])?;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+        rt.apply(&[save(X, "one"), save(Y, "two")]).unwrap();
+        let views = [X, Y].map(|u| s.view(&id, u).unwrap());
+        let rows = s
+            .facts_batch_parallel(&views, &Cancellation::default(), lanes)
+            .expect("affordable in serial order");
+        assert_eq!(rows[0].as_slice(), b"x");
+        assert_eq!(rows[1].as_slice().len(), 1_000_000);
+        assert_eq!(calls.load(Ordering::SeqCst), lanes * 2);
+        assert_eq!(rt.cache_stats().unwrap().writes, 2);
+        println!(
+            "suffix lanes={lanes} peak={} active={}",
+            budget.peak(),
+            budget.in_use()
+        );
+    }
+}

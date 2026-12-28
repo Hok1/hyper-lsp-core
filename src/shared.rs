@@ -928,6 +928,13 @@ pub trait WorkspaceFiles: Send + Sync {
     fn current(&self) -> bool {
         true
     }
+    /// Optional identity of a fully calibrated, continuously covered inventory.
+    /// Never reuse an epoch in this grant. Retire it before a change can be
+    /// visible, including on lost coverage. Return None if this is not provable.
+    /// The default permits normal authorized reads, not cached negative answers.
+    fn trusted_epoch(&self) -> Option<u64> {
+        None
+    }
 }
 /// One verified source and its analysis. Keep the pair alive while using
 /// transient text. Consumers retaining a clone must budget it separately.
@@ -946,16 +953,26 @@ pub struct CachedSnapshot {
 struct BoundFiles {
     session: Arc<Session>,
     revision: u64,
+    epoch: Option<u64>,
+    stale: std::sync::atomic::AtomicBool,
     files: Arc<dyn WorkspaceFiles>,
 }
 impl Session {
     /// Bind after synchronizing the authorized inventory and session changes.
     pub fn handle_with_files(self: &Arc<Self>, files: Arc<dyn WorkspaceFiles>) -> crate::Handle {
+        let revision = self.revision();
+        let epoch = if revision == u64::MAX {
+            None
+        } else {
+            files.trusted_epoch()
+        };
         crate::Handle {
             workspace: self.rt.scope.clone(),
             host: Arc::new(BoundFiles {
                 session: self.clone(),
-                revision: self.revision(),
+                revision,
+                epoch,
+                stale: false.into(),
                 files,
             }),
         }
@@ -997,7 +1014,7 @@ impl BoundFiles {
             let lease = state.reserve(&rt.budget, analyzer.bytes)?;
             (analyzer, lease)
         };
-        let text = self.files.read(uri)?;
+        let text = self.observe(self.files.read(uri))?;
         self.check(&self.session.id)?;
         let source_lease = self.reserve(text.len())?;
         let snapshot = crate::Snapshot {
@@ -1136,16 +1153,31 @@ impl BoundFiles {
             facts,
         })
     }
+    fn observe<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(Error::Stale)) {
+            self.stale.store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
     fn check(&self, id: &str) -> Result<()> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
         if self.session.id != id || self.revision == u64::MAX {
             return Err(Error::Denied);
+        }
+        if self.stale.load(Acquire) {
+            return Err(Error::Stale);
         }
         // The host callback may race a session change or grant revocation.
         // Check on both sides without holding the runtime lock across it.
         if self.session.revision() != self.revision
             || !self.files.current()
+            || self.files.trusted_epoch() != self.epoch
             || self.session.revision() != self.revision
+            || self.stale.load(Acquire)
         {
+            // A successful recalibration needs a fresh binding, even when
+            // the same document revision survived the loss of coverage.
+            self.stale.store(true, Release);
             return Err(Error::Stale);
         }
         Ok(())
@@ -1209,7 +1241,7 @@ impl HostServices for BoundFiles {
         let snapshot = if draft {
             self.session.read(session, uri)?
         } else {
-            let read = self.files.read(uri);
+            let read = self.observe(self.files.read(uri));
             self.validate(&rt.state.lock().unwrap(), c)?;
             self.check(session)?;
             let text = read?;
@@ -1303,7 +1335,7 @@ impl HostServices for BoundFiles {
         self.check(id)?;
         let snap = match self.session.read(id, uri) {
             Err(Error::Missing) => crate::Snapshot {
-                text: self.files.read(uri)?,
+                text: self.observe(self.files.read(uri))?,
                 version: 1,
                 revision: self.revision,
             },
@@ -1333,13 +1365,16 @@ impl HostServices for BoundFiles {
         resident.sort_unstable();
         let mut resident = resident.iter().peekable();
         let mut previous = String::new();
+        let caller_stale = std::cell::Cell::new(false);
         let mut emit = |uri: &str| {
             check()?;
             self.session.rt.host.check(uri)?;
-            f(uri)?;
+            let result = f(uri);
+            caller_stale.set(matches!(result, Err(Error::Stale)));
+            result?;
             check()
         };
-        self.files.visit(c, &mut |uri| {
+        let traversal = self.files.visit(c, &mut |uri| {
             if uri <= previous.as_str() {
                 return Err(Error::Invalid);
             }
@@ -1352,7 +1387,14 @@ impl HostServices for BoundFiles {
                 resident.next();
             }
             emit(uri)
-        })?;
+        });
+        // A visitor may abort an individual query with Stale even when
+        // the manifest itself is still valid.
+        if caller_stale.get() {
+            traversal?;
+        } else {
+            self.observe(traversal)?;
+        }
         for uri in resident {
             emit(uri)?;
         }

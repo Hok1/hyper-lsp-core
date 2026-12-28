@@ -26,6 +26,13 @@ mod elastic;
 #[path = "shared_parallel.rs"]
 mod parallel;
 use elastic::Extraction;
+#[cfg(all(windows, feature = "sqlite"))]
+struct Pending {
+    source: [u8; 32],
+    projection: Option<elastic::Projection>,
+}
+#[cfg(not(all(windows, feature = "sqlite")))]
+type Pending = [u8; 32];
 pub use elastic::FactWriter;
 type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;
 struct Analyzer {
@@ -683,8 +690,9 @@ impl Session {
                 (
                     &analyzers[&key.0].id,
                     key.1.as_str(),
-                    hash,
+                    &hash.source,
                     results[*i].as_slice(),
+                    hash.projection.as_ref().map(|p| p.keys.as_slice()),
                 )
             });
             if let Err(e) = store.save_rows(rows, cancel) {
@@ -706,7 +714,7 @@ impl Session {
         &self,
         view: &View,
         cancel: &Cancellation,
-        stage: Option<&mut Option<[u8; 32]>>,
+        stage: Option<&mut Option<Pending>>,
     ) -> Result<Arc<Facts>> {
         let mut state = self.rt.state.lock().unwrap();
         let owner = std::thread::current().id();
@@ -758,6 +766,7 @@ impl Session {
         snap.text.hash(&mut digest);
         #[cfg(all(windows, feature = "sqlite"))]
         let mut pending = None;
+        let mut projection = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(all(windows, feature = "sqlite"))]
             if persistent {
@@ -781,7 +790,14 @@ impl Session {
                 }
                 pending = Some(source);
             }
-            analyzer.run(&self.rt, &view.key.1, &snap.text, cancel, &mut lease)
+            analyzer.run(
+                &self.rt,
+                &view.key.1,
+                &snap.text,
+                cancel,
+                &mut lease,
+                stage.as_ref().map(|_| &mut projection),
+            )
         }));
 
         let mut state = self.rt.state.lock().unwrap();
@@ -813,12 +829,18 @@ impl Session {
         #[cfg(all(windows, feature = "sqlite"))]
         if let Some(source) = pending {
             if let Some(out) = stage {
-                *out = Some(source);
+                *out = Some(Pending { source, projection });
                 state.slots.get_mut(&view.key).unwrap().owner = Some(owner);
                 return Ok(facts);
             }
             let store = state.store.as_mut().ok_or(Error::Unavailable)?;
-            let row = (&analyzer.id, view.key.1.as_str(), &source, facts.as_slice());
+            let row = (
+                &analyzer.id,
+                view.key.1.as_str(),
+                &source,
+                facts.as_slice(),
+                None,
+            );
             if let Err(e) = store.save_rows([row], cancel) {
                 if e == Error::Cancelled {
                     return Err(e);
@@ -1100,7 +1122,7 @@ impl BoundFiles {
         let data = match cached {
             Some(data) => data,
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyzer.run(rt, uri, text, c, &mut lease)
+                analyzer.run(rt, uri, text, c, &mut lease, None)
             }))
             .map_err(|_| Error::Unavailable)??,
         };
@@ -1115,7 +1137,7 @@ impl BoundFiles {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
             if let Some(store) = state.store.as_mut()
-                && let Err(e) = store.save_rows([(id, uri, &source, data.as_slice())], c)
+                && let Err(e) = store.save_rows([(id, uri, &source, data.as_slice(), None)], c)
             {
                 if e == Error::Cancelled {
                     return Err(e);

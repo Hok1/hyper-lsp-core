@@ -2348,15 +2348,6 @@ fn managed_secondary_index_rolls_back_with_the_rows_after_an_insert_error() {
 #[path = "support/parallel_batch.rs"]
 mod parallel_batch;
 
-// Legacy provider fallback only for the negative control.
-trait BeforeInline {
-    fn candidate_keys(&mut self, keys: &[String]) -> Result<()>;
-}
-impl BeforeInline for FactWriter<'_> {
-    fn candidate_keys(&mut self, _: &[String]) -> Result<()> {
-        Ok(())
-    }
-}
 #[test]
 fn cold_projection_and_payload_publish_together_without_second_extraction() {
     let dir = CacheDir::new();

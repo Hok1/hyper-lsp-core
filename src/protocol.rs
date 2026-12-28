@@ -1,4 +1,5 @@
 use super::*;
+mod page_buffer;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 fn frame(input: &mut impl BufRead) -> io::Result<Value> {
@@ -187,6 +188,7 @@ fn dispatch(
             continue;
         };
         seq += 1;
+        let mut prepared = None;
         let result: std::result::Result<Value, (i32, &str)> = (|| {
             if msg["jsonrpc"] != "2.0" || shutdown {
                 return Err((-32600, "invalid request"));
@@ -257,39 +259,68 @@ fn dispatch(
                 {
                     let operation = METHODS.iter().find(|entry| entry.0 == method).unwrap().1;
                     let mut request = translate(operation, params, h, session, seq)?;
-                    let mut locations = Vec::new();
-                    for _ in 0..16 {
-                        let page = collect(p, h, &request, &token);
-                        match page.status {
-                            Status::Stale => return Err((-32801, "content modified")),
-                            Status::Cancelled => return Err((-32800, "cancelled")),
-                            Status::Ok | Status::Partial => {}
-                            _ => return Err((-32603, "query failed")),
-                        }
-                        for item in page.items {
-                            if item.confidence != Confidence::Exact {
-                                continue;
+                    let mut array = page_buffer::Array::new();
+                    let mut hover = None;
+                    let mut multiple = false;
+                    let staging = (-32603, "cannot stage response");
+                    {
+                        use serde::ser::{SerializeSeq, Serializer};
+                        let mut encoder = serde_json::Serializer::new(array.writer());
+                        let mut rows = encoder.serialize_seq(None).map_err(|_| staging)?;
+                        loop {
+                            let page = collect(p, h, &request, &token);
+                            match page.status {
+                                Status::Stale => return Err((-32801, "content modified")),
+                                Status::Cancelled => return Err((-32800, "cancelled")),
+                                Status::Ok | Status::Partial => {}
+                                _ => return Err((-32603, "query failed")),
                             }
-                            let location = json!({"uri":item.uri,"range":item.range});
-                            match operation{
-Operation::Hover=>locations.push(json!({"contents":{"kind":"plaintext","value":item.detail.unwrap_or(item.name)},"range":item.range})),
-Operation::DocumentSymbol|Operation::WorkspaceSymbol=>locations.push(json!({"name":item.name,"kind":symbol_kind(&item.kind),"location":location})),
-_=>locations.push(location)
-}
-                        }
-                        request.cursor = page.next_cursor;
-                        if request.cursor.is_none() {
-                            if operation == Operation::Hover {
-                                return Ok(if locations.len() == 1 {
-                                    locations.pop().unwrap()
-                                } else {
-                                    Value::Null
-                                });
+                            for item in page.items {
+                                if token.cancelled() {
+                                    return Err((-32800, "cancelled"));
+                                }
+                                if item.confidence != Confidence::Exact {
+                                    continue;
+                                }
+                                if operation == Operation::Hover {
+                                    if hover.is_some() {
+                                        multiple = true;
+                                    } else {
+                                        hover = Some(
+                                            json!({"contents":{"kind":"plaintext","value":item.detail.unwrap_or(item.name)},"range":item.range}),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                let location = json!({"uri":item.uri,"range":item.range});
+                                let row = match operation {
+                                    Operation::DocumentSymbol | Operation::WorkspaceSymbol => {
+                                        json!({"name":item.name,"kind":symbol_kind(&item.kind),"location":location})
+                                    }
+                                    _ => location,
+                                };
+                                rows.serialize_element(&row).map_err(|_| staging)?;
                             }
-                            return Ok(Value::Array(locations));
+                            request.cursor = page.next_cursor;
+                            if request.cursor.is_none() {
+                                break;
+                            }
                         }
+                        rows.end().map_err(|_| staging)?;
                     }
-                    Err((-32603, "page budget exceeded"))
+                    if operation == Operation::Hover {
+                        return Ok(if multiple {
+                            Value::Null
+                        } else {
+                            hover.unwrap_or(Value::Null)
+                        });
+                    }
+                    let body = array.finish().map_err(|_| staging)?;
+                    if !h.matches_revision(request.revision) {
+                        return Err((-32801, "content modified"));
+                    }
+                    prepared = Some(body);
+                    Ok(Value::Null)
                 }
                 _ => Err((-32601, "unsupported method")),
             }
@@ -300,6 +331,12 @@ _=>locations.push(location)
         } else {
             result
         };
+        if result.is_ok()
+            && let Some(body) = prepared
+        {
+            body.send(id, &mut output)?;
+            continue;
+        }
         let response = match result {
             Ok(value) => json!({"jsonrpc":"2.0","id":id,"result":value}),
             Err((code, message)) => {

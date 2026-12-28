@@ -86,5 +86,25 @@
     "boundary": "pressure_releases_later_successes_before_retrying_in_input_order",
     "path": "src/shared_parallel.rs",
     "statement": ".all(|s| !matches!(s.get(), Some(Err(e)) if *e != Error::BudgetExceeded));"
+  },
+  {
+    "rule": "projection-overflow",
+    "scope": "Managed SQLite candidate transaction",
+    "unit": "bytes per index entry",
+    "basis": "SQLite index b-tree local payload formula for the database page size, zero reserved bytes",
+    "effect": "Reserve spill space in both trees for long keys, never truncate the key",
+    "boundary": "managed_projection_admits_overflow_pages_and_expires_on_legacy_replace",
+    "path": "src/index/store.rs",
+    "statement": "let local = (page - 12) * 64 / 255 - 23;"
+  },
+  {
+    "rule": "candidate-segment",
+    "scope": "SQLite cold projection",
+    "unit": "document IDs per index segment",
+    "basis": "Match batch locality",
+    "effect": "Search all segments, no document cap",
+    "boundary": "inline_segments_preserve_tail_and_expire_only_the_replaced_file",
+    "path": "src/index/store.rs",
+    "statement": "let mut key=tx.prepare_cached(\"INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING\")?;"
   }
 ]

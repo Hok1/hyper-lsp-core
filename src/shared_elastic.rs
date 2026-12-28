@@ -8,6 +8,11 @@ pub(super) enum Extraction {
     Elastic(Box<Elastic>),
 }
 
+pub(super) struct Projection {
+    #[cfg_attr(not(all(windows, feature = "sqlite")), allow(dead_code))]
+    pub(super) keys: Vec<String>,
+    _lease: Lease,
+}
 /// One extraction. Scratch leases are independent of the returned payload.
 /// Reserve scratch before building temporary state and drop it when freed.
 /// Any failed reservation or write aborts publication, even if ignored.
@@ -15,10 +20,43 @@ pub struct FactWriter<'a> {
     rt: &'a Runtime,
     cancel: &'a Cancellation,
     lease: &'a mut Lease,
+    projection: Option<&'a mut Option<Projection>>,
     bytes: Vec<u8>,
     failure: Option<Error>,
 }
 impl FactWriter<'_> {
+    /// True only during a new extraction for an authorized saved batch.
+    /// Ordinary on-demand reads and drafts need no candidate allocation.
+    pub fn wants_candidate_keys(&self) -> bool {
+        self.projection.is_some()
+    }
+    /// Submit the provider's complete file-local candidate keys once while
+    /// the parsed tree is live. Only durable saved batches collect keys.
+    /// Missing projection is unknown, distinct from a proven empty set.
+    /// Include the key scheme in Analysis identity. Caller budgets its inputs.
+    pub fn candidate_keys(&mut self, keys: &[String]) -> Result<()> {
+        self.check()?;
+        let Some(slot) = self.projection.as_ref() else {
+            return Ok(());
+        };
+        if slot.is_some() {
+            return self.fail(Error::Invalid);
+        }
+        let bytes = keys.iter().fold(std::mem::size_of_val(keys), |n, k| {
+            n.saturating_add(k.len())
+        });
+        let lease = self.scratch(bytes.max(1))?;
+        let mut copy = Vec::with_capacity(keys.len());
+        for k in keys {
+            self.check()?;
+            copy.push(k.clone());
+        }
+        **self.projection.as_mut().unwrap() = Some(Projection {
+            keys: copy,
+            _lease: lease,
+        });
+        Ok(())
+    }
     fn fail<T>(&mut self, error: Error) -> Result<T> {
         Err(self.failure.get_or_insert(error).clone())
     }
@@ -150,6 +188,7 @@ impl Analyzer {
         text: &str,
         c: &Cancellation,
         lease: &mut Lease,
+        projection: Option<&mut Option<Projection>>,
     ) -> Result<Vec<u8>> {
         match &self.extract {
             Extraction::Fixed(f) => f(uri, text, c),
@@ -158,6 +197,7 @@ impl Analyzer {
                     rt,
                     cancel: c,
                     lease,
+                    projection,
                     bytes: Vec::new(),
                     failure: None,
                 };

@@ -55,6 +55,13 @@ impl Drop for Store {
     }
 }
 
+type SavedRow<'a> = (
+    &'a Analysis,
+    &'a str,
+    &'a [u8; 32],
+    &'a [u8],
+    Option<&'a [String]>,
+);
 impl Store {
     pub(crate) fn record(&mut self, error: Error) {
         self.stats.last_error = Some(error);
@@ -405,29 +412,67 @@ impl Store {
 
     pub(crate) fn save_rows<'a>(
         &mut self,
-        rows: impl IntoIterator<Item = (&'a Analysis, &'a str, &'a [u8; 32], &'a [u8])>,
+        rows: impl IntoIterator<Item = SavedRow<'a>>,
         cancel: &Cancellation,
     ) -> Result<()> {
         let mut checked = Vec::new();
-        for (id, uri, source, data) in rows {
+        for (id, uri, source, data, keys) in rows {
             if cancel.cancelled() {
                 return Err(Error::Cancelled);
             }
-            checked.push((id, uri, source, data, self.checksum(id, uri, source, data)?));
+            checked.push((
+                id,
+                uri,
+                source,
+                data,
+                keys,
+                self.checksum(id, uri, source, data)?,
+            ));
         }
         let count = checked.len();
-        let growth = checked.iter().fold(0u64, |sum, (id, uri, _, data, _)| {
-            // Include overflow pages, key bytes and b-tree splits per insert.
-            let bytes = data.len() + uri.len() + id.provider.len() + id.config.len();
-            sum.saturating_add((bytes as u64).saturating_mul(2))
-                .saturating_add(256 << 10)
-        });
+        let projected = checked.iter().any(|r| r.4.is_some());
+        let page: u64 = if projected {
+            self.index
+                .0
+                .query_row("PRAGMA page_size", [], |r| r.get(0))?
+        } else {
+            0
+        };
+        let growth = checked
+            .iter()
+            .fold(0u64, |sum, (id, uri, _, data, keys, _)| {
+                let sum = keys.unwrap_or_default().iter().fold(sum, |n, k| {
+                    // Both WITHOUT ROWID trees contain the key. A long
+                    // entry can consume a separate overflow page in each.
+                    let entry = (k.len() as u64).saturating_add(64);
+                    let local = (page - 12) * 64 / 255 - 23;
+                    let spill = if entry > local { page } else { 0 };
+                    n.saturating_add(entry.saturating_add(spill).saturating_mul(4))
+                });
+                // Include overflow pages, key bytes and b-tree splits per insert.
+                let bytes = data.len() + uri.len() + id.provider.len() + id.config.len();
+                sum.saturating_add((bytes as u64).saturating_mul(2))
+                    .saturating_add(256 << 10)
+            });
         let _claim = self.admit(growth)?;
         let tx = self.index.0.transaction()?;
         {
+            if projected {
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS candidate_doc(
+                    id INTEGER PRIMARY KEY, uri TEXT NOT NULL,provider TEXT NOT NULL, UNIQUE(uri,provider));
+                    CREATE TABLE IF NOT EXISTS candidate_lookup(
+                    segment INTEGER NOT NULL,k TEXT NOT NULL,id INTEGER NOT NULL,PRIMARY KEY(segment,k,id)) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS by_doc ON candidate_lookup(id);
+                    CREATE TRIGGER IF NOT EXISTS expire_before_write BEFORE INSERT ON shared_facts_v1 BEGIN
+                    DELETE FROM candidate_lookup WHERE id=(SELECT id FROM candidate_doc WHERE uri=NEW.uri AND provider=NEW.provider);
+                    DELETE FROM candidate_doc WHERE uri=NEW.uri AND provider=NEW.provider; END;
+                    CREATE TRIGGER IF NOT EXISTS expire_after_delete AFTER DELETE ON shared_facts_v1 BEGIN
+                    DELETE FROM candidate_lookup WHERE id=(SELECT id FROM candidate_doc WHERE uri=OLD.uri AND provider=OLD.provider);
+                    DELETE FROM candidate_doc WHERE uri=OLD.uri AND provider=OLD.provider; END;")?;
+            }
             let mut insert=tx.prepare_cached("INSERT OR REPLACE INTO shared_facts_v1(uri,provider,version,config,source,payload,checksum)
             VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
-            for (id, uri, source, data, checksum) in checked {
+            for (id, uri, source, data, keys, checksum) in checked {
                 if cancel.cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -440,6 +485,18 @@ impl Store {
                     data,
                     checksum.as_slice()
                 ])?;
+                if let Some(keys) = keys {
+                    tx.prepare_cached("INSERT INTO candidate_doc(uri,provider) VALUES(?,?)")?
+                        .execute(params![uri, id.provider])?;
+                    let doc = tx.last_insert_rowid();
+                    let mut key=tx.prepare_cached("INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING")?;
+                    for k in keys {
+                        if cancel.cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        key.execute(params![k, doc])?;
+                    }
+                }
                 #[cfg(test)]
                 interruption::after_insert();
             }

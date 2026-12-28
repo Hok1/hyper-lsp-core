@@ -2347,3 +2347,194 @@ fn managed_secondary_index_rolls_back_with_the_rows_after_an_insert_error() {
 
 #[path = "support/parallel_batch.rs"]
 mod parallel_batch;
+
+#[test]
+fn cold_projection_and_payload_publish_together_without_second_extraction() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("p");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    rt.install_elastic(id.clone(), move |_, text, _, out| {
+        count.fetch_add(1, Ordering::Relaxed);
+        assert!(out.wants_candidate_keys());
+        out.candidate_keys(&[text.to_owned()])?;
+        out.append(text.as_bytes())
+    })
+    .unwrap();
+    let session = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    rt.apply(&[save(X, "alpha"), save(Y, "omega")]).unwrap();
+    let batch = || session.facts_batch(&[session.view(&id, X)?, session.view(&id, Y)?], &c);
+    batch().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    let check = || {
+        db.query_row("SELECT count(*) FROM candidate_lookup k JOIN candidate_doc d ON d.id=k.id JOIN shared_facts_v1 f USING(uri,provider) WHERE CAST(f.payload AS TEXT)=k.k",[], |r|r.get::<_,usize>(0)).unwrap_or_default()
+    };
+    assert_eq!(check(), 2);
+    db.execute_batch("CREATE TRIGGER stop_key BEFORE INSERT ON candidate_lookup WHEN NEW.k='zeta' BEGIN SELECT RAISE(ABORT,'key failure'); END;").unwrap();
+    rt.apply(&[save(X, "beta"), save(Y, "zeta")]).unwrap();
+    assert!(batch().is_err());
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM shared_facts_v1 WHERE CAST(payload AS TEXT) IN ('beta','zeta')",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER stop_key").unwrap();
+    batch().unwrap();
+    assert_eq!(check(), 2);
+    rt.try_revoke().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM candidate_lookup", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn managed_projection_admits_overflow_pages_and_expires_on_legacy_replace() {
+    let dir = CacheDir::new();
+    let id = key("long");
+    let budget = Arc::new(Budget::new(4_000_000));
+    let open = || Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
+    {
+        let rt = open();
+        rt.install_elastic(id.clone(), |_, _, _, out| {
+            let _tmp = out.scratch(200_000)?;
+            out.candidate_keys(
+                &(0..64)
+                    .map(|i| format!("{i}{}", "x".repeat(2200)))
+                    .collect::<Vec<_>>(),
+            )?;
+            out.append(b"x")
+        })
+        .unwrap();
+        rt.apply(&[save(X, "one")]).unwrap();
+        let s = rt.session("s").unwrap();
+        s.facts_batch(&[s.view(&id, X).unwrap()], &Cancellation::default())
+            .expect("disk has room for both index trees");
+    }
+    let count = || {
+        rusqlite::Connection::open(dir.0.join("index-v1.sqlite"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM candidate_lookup", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 64);
+    {
+        let rt = open();
+        install(&rt, id.clone(), &Arc::new(AtomicUsize::new(0)));
+        rt.apply(&[save(X, "two")]).unwrap();
+        let s = rt.session("t").unwrap();
+        assert!(read(&s, &id, X).unwrap().ends_with("two"));
+        assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    }
+    assert_eq!(count(), 0);
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn incomplete_projection_never_publishes_and_no_keys_differs_from_empty() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("p");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        match text {
+            "empty" => out.candidate_keys(&[])?,
+            "twice" => {
+                out.candidate_keys(&[])?;
+                let _ = out.candidate_keys(&[]);
+            }
+            "big" => {
+                let _ = out.candidate_keys(&["x".repeat(2_000_001)]);
+            }
+            _ => {}
+        }
+        out.append(b"unit")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let write = |y: &str| {
+        rt.apply(&[save(X, "empty"), save(Y, y)])?;
+        s.facts_batch_parallel(&[s.view(&id, X)?, s.view(&id, Y)?], &c, 2)
+    };
+    assert!(matches!(write("twice"), Err(Error::Invalid)));
+    assert!(matches!(write("big"), Err(Error::BudgetExceeded)));
+    assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    write("missing").unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT group_concat(uri) FROM candidate_doc", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        X
+    );
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+}
+
+#[test]
+fn inline_segments_preserve_tail_and_expire_only_the_replaced_file() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("p");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into(), text.into()])?;
+        out.append(b"facts")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let paths: Vec<_> = (0..65).map(|i| format!("{ROOT}file{i}")).collect();
+    for batch in paths.chunks(32) {
+        rt.apply(&batch.iter().map(|u| save(u, "same")).collect::<Vec<_>>())
+            .unwrap();
+        let views = batch
+            .iter()
+            .map(|u| s.view(&id, u).unwrap())
+            .collect::<Vec<_>>();
+        s.facts_batch_parallel(&views, &c, 4).unwrap();
+    }
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    let hits = || {
+        db.query_row(
+            "SELECT count(*),count(DISTINCT segment) FROM candidate_lookup WHERE k='same'",
+            [],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(hits(), (65, 3));
+    rt.apply(&[save(&paths[31], "changed")]).unwrap();
+    s.facts_batch(&[s.view(&id, &paths[31]).unwrap()], &c)
+        .unwrap();
+    assert_eq!(hits(), (64, 3));
+    assert_eq!(
+        db.query_row(
+            "SELECT uri FROM candidate_doc JOIN candidate_lookup USING(id) WHERE k='changed'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        paths[31]
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT k FROM candidate_doc JOIN candidate_lookup USING(id) WHERE uri=?",
+            [&paths[64]],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "same"
+    );
+}

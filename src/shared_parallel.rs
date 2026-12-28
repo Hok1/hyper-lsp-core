@@ -38,7 +38,7 @@ impl Session {
         cancel: &Cancellation,
         workers: usize,
         results: &mut Vec<Arc<Facts>>,
-        staged: &mut Vec<(usize, [u8; 32])>,
+        staged: &mut Vec<(usize, Pending)>,
     ) -> Result<()> {
         let lanes = workers.min(views.len());
         if lanes == 1 {

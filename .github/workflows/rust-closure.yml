@@ -1,0 +1,25 @@
+name: Rust 57 immutable closure control
+on:
+  push:
+    branches: [bench/rust-ready-scope]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-rust-lsp
+          ref: 0e8e7772a9813c2b81319c1304a39105924034d9
+          persist-credentials: false
+          path: target/rust
+      - run: python -I tools/bench-rust/prepare.py
+      - working-directory: target/rust
+        run: |
+          cargo fetch --locked
+          if ($LASTEXITCODE) {exit 1}
+          cargo test --release --offline --locked -j1 --test manifest -- --test-threads=1 --nocapture --exact access_oracle_rejects_correct_full_scans_and_stale_zero_read_answers proof::paired

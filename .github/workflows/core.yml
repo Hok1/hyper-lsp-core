@@ -1,7 +1,7 @@
 name: Core
 on:
   push:
-    branches: ['**']
+    branches-ignore: [bench/rust-ready-scope]
   pull_request:
 permissions:
   contents: read

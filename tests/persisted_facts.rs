@@ -2396,3 +2396,47 @@ fn cold_projection_and_payload_publish_together_without_second_extraction() {
         0
     );
 }
+
+#[test]
+fn managed_projection_admits_overflow_pages_and_expires_on_legacy_replace() {
+    let dir = CacheDir::new();
+    let id = key("long");
+    let budget = Arc::new(Budget::new(4_000_000));
+    let open = || Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
+    {
+        let rt = open();
+        rt.install_elastic(id.clone(), |_, _, _, out| {
+            let _tmp = out.scratch(200_000)?;
+            out.candidate_keys(
+                &(0..64)
+                    .map(|i| format!("{i}{}", "x".repeat(2200)))
+                    .collect::<Vec<_>>(),
+            )?;
+            out.append(b"x")
+        })
+        .unwrap();
+        rt.apply(&[save(X, "one")]).unwrap();
+        let s = rt.session("s").unwrap();
+        s.facts_batch(&[s.view(&id, X).unwrap()], &Cancellation::default())
+            .expect("disk has room for both index trees");
+    }
+    let count = || {
+        rusqlite::Connection::open(dir.0.join("index-v1.sqlite"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM candidate_lookup", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 64);
+    {
+        let rt = open();
+        install(&rt, id.clone(), &Arc::new(AtomicUsize::new(0)));
+        rt.apply(&[save(X, "two")]).unwrap();
+        let s = rt.session("t").unwrap();
+        assert!(read(&s, &id, X).unwrap().ends_with("two"));
+        assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    }
+    assert_eq!(count(), 0);
+    assert_eq!(budget.in_use(), 0);
+}

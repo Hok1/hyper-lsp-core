@@ -2225,3 +2225,5 @@ fn idle_verified_hits_yield_to_other_worktrees_and_direct_host_reservations() {
     drop(rt);
     assert_eq!(budget.in_use(), 0);
 }
+#[path = "support/ready.rs"]
+mod ready;

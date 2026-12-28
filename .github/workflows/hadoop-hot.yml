@@ -53,7 +53,7 @@ jobs:
             $side='hadoop'
             $env:PAIR=$variant
             $env:CASE=$side
-            $p=Start-Process -FilePath $exe -ArgumentList 'scale','--exact','--nocapture' -PassThru -NoNewWindow -RedirectStandardOutput $variant.log
+            $p=Start-Process -FilePath $exe -ArgumentList 'scale','--exact','--nocapture' -PassThru -NoNewWindow -RedirectStandardOutput "$variant.log"
             $ws=0L
             $private=0L
             $cpu=0
@@ -66,10 +66,11 @@ jobs:
             }
             $p.WaitForExit()
             Write-Output "MIX $side ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
-            Get-Content $variant.log | Select-String '^(MIX |COUNTS|MANAGED|RESIDENT|SIEVE )'
-            if ($p.ExitCode){throw 'provider failure'}
-            $rows=@(Get-Content $variant.log | Where-Object {$_ -match '^ENDPOINT '})
+            Get-Content "$variant.log" | Select-String '^(MIX |COUNTS|MANAGED|RESIDENT|SIEVE )'
+            if ($p.ExitCode){Get-Content "$variant.log" -Tail 12;throw "provider failure"}
+            $rows=@(Get-Content "$variant.log" | Where-Object {$_ -match '^ENDPOINT '})
             if ($rows.Length -ne 459){throw 'incomplete'}
             if($variant -eq 'baseline'){$control=$rows -join "`n"}elseif(($rows -join "`n") -cne $control){throw 'endpoint mismatch'}
             Write-Output "SIEVE $variant 459 endpoints equal"
           }
+

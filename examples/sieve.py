@@ -8,7 +8,7 @@ def edit(path,old,new):
 shared="core/src/shared.rs"
 store="core/src/index/store.rs"
 java="src/adapter/hosted/shared.rs"
-edit(shared,"pub struct CachedSnapshot", "pub struct CachedSnapshot")
+
 with open(shared,"a") as f:
     f.write("""
 pub static PROJECT: std::sync::OnceLock<fn(&[u8])->Option<Vec<u8>>> = std::sync::OnceLock::new();
@@ -48,6 +48,7 @@ edit(java,'if config.trim().is_empty()', '''if std::env::var("PAIR").unwrap()!="
                 let unit:Unit=serde_json::from_slice(Shared::section(data,Section::Unit).ok()?).ok()?;
                 let mut keys=std::collections::BTreeSet::new();
                 for s in &unit.sites {keys.insert(s.name.as_str());keys.insert(s.owner.as_ref());}
+                for (_,key,_) in unit.accessors.keys(){keys.insert(key.as_str());}
                 serde_json::to_vec(&(keys,unit.syntax_gap,unit.parents,unit.base)).ok()
             });
         }
@@ -69,3 +70,34 @@ edit(java,'if method.row_bytes <= self.store_limit', '''if hyper_lsp_core::share
 edit(java,'if method.row_bytes <= self.store_limit || self.working_bytes < 65536','if hyper_lsp_core::shared::PROJECT.get().is_some() || method.row_bytes <= self.store_limit || self.working_bytes < 65536')
 edit(store,'if let Some((payload,hash))=hint {','if let Some((payload,hash))=hint.filter(|_|std::env::var("PAIR").unwrap()!="holes" || (!uri.contains("Clock") && source[0]>=20)) {')
 edit("scripts/mixed.inc",'let stats=rt.cache_stats().unwrap();','''let stats=rt.cache_stats().unwrap();println!("SIEVE tag={tag} skips={} fallback={}",hyper_lsp_core::shared::SKIPS.swap(0,Relaxed),hyper_lsp_core::shared::FALLBACKS.swap(0,Relaxed));''')
+# Synthetic same-length external replacement, denied read and explicit invalidation
+# on the public fixture; never modify a project file.
+test="scripts/mixed.inc"
+edit(test,"struct Inputs {","static FAULT:AtomicUsize=AtomicUsize::new(0);\nstruct Inputs {")
+edit(test,'Ok(std::fs::read_to_string(path).unwrap().into())','''let text=std::fs::read_to_string(path).unwrap();
+        if u.ends_with("/hadoop/yarn/util/ControlledClock.java") {
+            match FAULT.load(Relaxed) {
+                1=>{let new=text.replace("getTime","notTime");assert_ne!(new,text);assert_eq!(new.len(),text.len());return Ok(new.into())},
+                2=>return Err(Error::Denied),
+                _=>{}
+            }
+        }
+        Ok(text.into())''')
+edit(test,'drop((p,h,session));','''if std::env::var("PAIR").unwrap()=="projected" {
+        let probe=||h.read_cached_facts("S",j.analysis(),&caller,&c);
+        assert!(probe().unwrap().facts.is_some());
+        FAULT.store(1,Relaxed);
+        assert!(probe().unwrap().facts.is_none());
+        FAULT.store(2,Relaxed);
+        assert!(matches!(probe(),Err(Error::Denied)));
+        FAULT.store(0,Relaxed);
+        assert!(probe().unwrap().facts.is_some());
+        rt.invalidate(j.analysis(),&[&caller]).unwrap();
+        assert!(matches!(probe(),Err(Error::Stale)));
+        let (next,next_handle)=attach();
+        assert!(next_handle.read_cached_facts("S",j.analysis(),&caller,&c).unwrap().facts.is_none());
+        drop((next,next_handle));
+        println!("SIEVE verified digest, deny, restore, invalidate and rebind");
+    }
+    drop((p,h,session));''')
+

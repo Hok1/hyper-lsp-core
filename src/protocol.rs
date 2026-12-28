@@ -1,39 +1,8 @@
 use super::*;
+mod incoming;
 mod page_buffer;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Read, Write};
-fn frame(input: &mut impl BufRead) -> io::Result<Value> {
-    let mut size = None;
-    let mut header = input.take(8192);
-    loop {
-        let mut line = String::new();
-        if header.read_line(&mut line)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        if line == "\r\n" {
-            break;
-        }
-        let (name, value) = line.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
-        if name.eq_ignore_ascii_case("Content-Length") {
-            if size.is_some() {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            size = Some(
-                value
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| io::ErrorKind::InvalidData)?,
-            );
-        }
-    }
-    let mut body = vec![
-        0;
-        size.filter(|s| *s <= 1048576)
-            .ok_or(io::ErrorKind::InvalidData)?
-    ];
-    input.read_exact(&mut body)?;
-    Ok(serde_json::from_slice(&body)?)
-}
+use std::io::{self, BufRead, Write};
 fn change(
     provider: &dyn LanguageProvider,
     h: &Handle,
@@ -106,8 +75,9 @@ fn connect(
     let result = std::thread::scope(|scope| {
         let state = &pending;
         let worker = scope.spawn(move || dispatch(p, h, session, rx, output, state, routes));
+        let mut frames = incoming::Frames::default();
         let read_result = loop {
-            let msg = match frame(&mut input) {
+            let (msg, token, permit) = match frames.next(&mut input) {
                 Ok(m) => m,
                 Err(e) => break Err(e),
             };
@@ -122,7 +92,7 @@ fn connect(
                 continue;
             }
             let exit = msg["method"] == "exit";
-            let token = Cancellation::default();
+
             if let Some(id) = msg.get("id") {
                 let mut active = pending.lock().unwrap();
                 if active.contains_key(&id.to_string()) {
@@ -130,7 +100,7 @@ fn connect(
                 }
                 active.insert(id.to_string(), token.clone());
             }
-            if tx.send((msg, token)).is_err() || exit {
+            if tx.send((msg, token, permit)).is_err() || exit {
                 break Ok(());
             }
         };
@@ -140,10 +110,10 @@ fn connect(
                 token.cancel()
             }
         }
-        worker
+        let dispatched = worker
             .join()
-            .map_err(|_| io::Error::other("request worker stopped"))?
-            .and(read_result)
+            .map_err(|_| io::Error::other("request worker stopped"))?;
+        read_result.and(dispatched)
     });
     p.release(h, Some(session), "disconnect");
     result
@@ -175,7 +145,7 @@ fn dispatch(
     p: &dyn LanguageProvider,
     h: &Handle,
     session: &str,
-    rx: std::sync::mpsc::Receiver<(Value, Cancellation)>,
+    rx: std::sync::mpsc::Receiver<incoming::Message>,
     mut output: impl Write,
     pending: &Pending,
     routes: Option<&Routes<'_>>,
@@ -191,7 +161,8 @@ fn dispatch(
     }
     let mut seq = 0u64;
     loop {
-        let (msg, token) = rx.recv().map_err(|_| io::ErrorKind::UnexpectedEof)?;
+        let (msg, token, permit) = rx.recv().map_err(|_| io::ErrorKind::UnexpectedEof)?;
+        drop(permit);
         let method = msg["method"].as_str().unwrap_or("");
         let params = &msg["params"];
         if method == "exit" {

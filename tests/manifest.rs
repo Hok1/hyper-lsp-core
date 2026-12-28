@@ -522,3 +522,34 @@ fn pinned_joint_result_does_not_pin_optional_cache_metadata() {
     drop((first, second));
     assert_eq!(budget.in_use(), 0);
 }
+
+#[test]
+fn a_lost_manifest_does_not_revive_on_recalibration() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct Host(AtomicBool, AtomicUsize);
+    impl WorkspaceFiles for Host {
+        fn current(&self) -> bool {
+            self.0.load(SeqCst)
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            self.1.fetch_add(1, SeqCst);
+            Ok("saved".into())
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f("file:///w/x")
+        }
+    }
+    let files = Arc::new(Host(AtomicBool::new(true), AtomicUsize::new(0)));
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(2_000_000))).unwrap();
+    let session = rt.session("s").unwrap();
+    let old = session.handle_with_files(files.clone());
+    let r = old.revision();
+    files.0.store(false, SeqCst);
+    assert_eq!(old.revision(), u64::MAX);
+    files.0.store(true, SeqCst);
+    let new = session.handle_with_files(files.clone());
+    assert_eq!(new.revision(), r);
+    assert!(matches!(old.read("s", "file:///w/x"), Err(Error::Stale)));
+    assert_eq!(files.1.load(SeqCst), 0);
+    assert_eq!(new.read("s", "file:///w/x").unwrap().text.as_ref(), "saved");
+}

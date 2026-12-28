@@ -479,7 +479,7 @@ impl Store {
                 if cancel.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if insert.execute(params![
+                require_insert(insert.execute(params![
                     uri,
                     id.provider,
                     id.version,
@@ -487,18 +487,12 @@ impl Store {
                     source.as_slice(),
                     data,
                     checksum.as_slice()
-                ])? != 1
-                {
-                    return Err(Error::Invalid);
-                }
+                ])?)?;
                 if let Some(keys) = keys {
-                    if tx
-                        .prepare_cached("INSERT INTO candidate_doc(uri,provider) VALUES(?,?)")?
-                        .execute(params![uri, id.provider])?
-                        != 1
-                    {
-                        return Err(Error::Invalid);
-                    }
+                    require_insert(
+                        tx.prepare_cached("INSERT INTO candidate_doc(uri,provider) VALUES(?,?)")?
+                            .execute(params![uri, id.provider])?,
+                    )?;
                     let doc = tx.last_insert_rowid();
                     let mut key=tx.prepare_cached("INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING")?;
                     let mut seal = candidate_binding(&self.domain, id, uri, source, &checksum)?;
@@ -506,18 +500,13 @@ impl Store {
                         if cancel.cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        if key.execute(params![k, doc])? != 1 {
-                            return Err(Error::Invalid);
-                        }
+                        require_insert(key.execute(params![k, doc])?)?;
                         seal = extend_projection(seal, k)?;
                     }
-                    if tx
-                        .prepare_cached("INSERT INTO candidate_check(id,seal) VALUES(?,?)")?
-                        .execute(params![doc, seal.as_slice()])?
-                        != 1
-                    {
-                        return Err(Error::Invalid);
-                    }
+                    require_insert(
+                        tx.prepare_cached("INSERT INTO candidate_check(id,seal) VALUES(?,?)")?
+                            .execute(params![doc, seal.as_slice()])?,
+                    )?;
                 }
                 #[cfg(test)]
                 interruption::after_insert();
@@ -646,4 +635,11 @@ fn projection_digest(
 
 fn extend_projection(hash: [u8; 32], key: &str) -> Result<[u8; 32]> {
     digest([hash, digest(key.as_bytes())?].as_flattened())
+}
+
+fn require_insert(changes: usize) -> Result<()> {
+    if changes != 1 {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }

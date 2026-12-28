@@ -94,19 +94,23 @@ still enforce the same manifest, grant, revision and cancellation checks.
 Opening a Runtime does not enumerate or build a project. A host can bind one
 Runtime per authorized worktree and grant, share the global Budget, install
 providers and reserve a dedicated indexing Session. Check `cache_stats()`
-for an active store. A disabled store can have a successful open. Never
+for an active store. A disabled store can have a successful open and return
+stats with zero `reserved_bytes` and a `last_error`. Never
 label live-only analysis as persisted.
 
 1. Enumerate the authorized saved inventory and account for provider inputs
    and project configuration separately. Never submit editor overlays as Saved.
 2. Schedule small groups outside the UI and dispatch locks. Confirm current
-   content and authorization, apply Saved inputs, create fresh views, then
+   content and authorization, apply Saved inputs, capture
+   `let batch_revision = session.revision();` before creating fresh views, then
    call `facts_batch` on 1–32 distinct saved URIs per provider. On pressure
    retry smaller groups. On cancellation or stale authority discard progress
    for the obsolete generation. Never count a failed transaction as indexed.
 3. Drop batch results and views. Release only idle saved sources with
-   `release_saved(&session, session.revision(), uris, cancel)`. This advances
-   revisions. Rebind handles and restart stale pages. Coalesce parallel edits
+   `release_saved(&session, batch_revision, uris, cancel)`. Never refresh the
+   expected revision to force a release. Reconfirm inputs on Stale and keep host
+   source leases until release succeeds. Success advances revisions.
+   Rebind handles and restart stale pages. Coalesce parallel edits
    and yield to interactive work between groups. Keep in-use sources intact.
 4. Publish planned, confirmed, failed and pending counts for one generation.
    Mark ready only after matching all required inputs and revalidating the

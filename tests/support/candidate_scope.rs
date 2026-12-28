@@ -381,3 +381,67 @@ fn missing_or_mutated_key_cannot_exclude_a_target() {
         );
     }
 }
+
+#[test]
+fn suppressed_key_insert_cannot_seal_an_incomplete_projection() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("claims");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into(), text.into()])?;
+        out.append(b"facts")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    s.facts_batch(&[s.view(&id, X).unwrap()], &c).unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER suppress BEFORE INSERT ON candidate_lookup WHEN NEW.k='R/m' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let write = || s.facts_batch(&[s.view(&id, Y).unwrap()], &c);
+    assert!(write().is_err());
+    assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    db.execute_batch("DROP TRIGGER suppress").unwrap();
+    write().unwrap();
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+}
+
+#[test]
+fn resident_content_cannot_override_a_conflicting_inventory_stamp() {
+    struct Newer;
+    impl WorkspaceFiles for Newer {
+        fn trusted_epoch(&self) -> Option<u64> {
+            Some(2)
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f(X)
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            Ok("R/m".into())
+        }
+        fn confirmed_digest(&self, _: &str) -> Result<Option<[u8; 32]>> {
+            Ok(Some([
+                47, 31, 33, 226, 34, 79, 94, 15, 22, 141, 67, 5, 87, 98, 242, 112, 49, 36, 17, 183,
+                57, 208, 149, 247, 133, 61, 97, 75, 207, 54, 89, 85,
+            ]))
+        }
+    }
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("claims");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"facts")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "R/x")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    s.facts_batch(&[s.view(&id, X).unwrap()], &c).unwrap();
+    let h = s.handle_with_files(Arc::new(Newer));
+    assert!(matches!(
+        h.prepare_candidates("s", &id, &c),
+        Err(Error::Stale)
+    ));
+    assert_eq!(h.revision(), u64::MAX);
+}

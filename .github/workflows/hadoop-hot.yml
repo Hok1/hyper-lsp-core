@@ -1,0 +1,85 @@
+name: Disposable Java method projection and full provider comparison
+on:
+  push:
+    branches: [bench/inline-hadoop]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: 5fd1df5edba729e64ef9b53c1e88f832ee2ce140
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: 8037c616b4211b8a69e69ac9dc8901e5ec521cf6
+          path: fixture
+          sparse-checkout: scripts
+          persist-credentials: false
+      - run: |
+          foreach($f in @("mixed.inc","memory.ps1","scale_sources.py")){Copy-Item "fixture/scripts/$f" scripts/ -Force}
+          python -I core/examples/epoch/stage.py
+          if ($LASTEXITCODE){exit 1}
+          cargo fetch --locked
+          if ($LASTEXITCODE){exit 1}
+          Add-Content Cargo.toml @('','[patch."https://github.com/Hok1/hyper-lsp-core"]','hyper-lsp-core = {path="core"}')
+          cargo metadata --offline --format-version 1 | Out-Null
+          if ($LASTEXITCODE){exit 1}
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          repository: apache/hadoop
+          ref: 4d7825309348956336b8f06a08322b78422849b1
+          path: target/real/hadoop
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            **/*.java
+            **/*.xml
+            **/application*.properties
+            **/application*.yml
+            **/application*.yaml
+      - run: python -I scripts/scale_sources.py hadoop
+      - run: Copy-Item scripts/mixed.inc tests/mixed.rs
+      - name: Sequential public-provider workload
+        shell: pwsh
+        run: |
+          ./scripts/memory.ps1
+          $ErrorActionPreference='Stop'
+          $events=cargo test --release --locked --offline -j1 --features persistent --test mixed --no-run --message-format=json
+          if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
+          $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'mixed'}).executable
+          $failures=0
+          foreach ($variant in 'split','one','two','four') {
+            $side='hadoop'
+            $env:PAIR=$variant
+            $env:CASE=$side
+            $p=Start-Process -FilePath $exe -ArgumentList 'scale','--exact','--nocapture' -PassThru -NoNewWindow -RedirectStandardOutput "$variant.log"
+            $ws=0L
+            $private=0L
+            $cpu=0
+            while(!$p.HasExited){
+              $p.Refresh()
+              $ws=[Math]::Max($ws,$p.PeakWorkingSet64)
+              $private=[Math]::Max($private,[JavaMemory]::PrivateWorkingSet($p.Handle))
+              $cpu=[Math]::Max([double]$cpu,[double]$p.TotalProcessorTime.TotalMilliseconds)
+              Start-Sleep -Milliseconds 15
+            }
+            $p.WaitForExit()
+            Write-Output "MIX $side ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
+            Get-Content "$variant.log" | Select-String '^(MIX |COUNTS|MANAGED|RESIDENT|SIEVE |CALIBRATED|FENCE |RADIUS |CANDIDATES )'
+            if ($p.ExitCode){Get-Content "$variant.log" -Tail 12;throw "provider failure"}
+            $rows=@(Get-Content "$variant.log" | Where-Object {$_ -match '^ENDPOINT '})
+            if ($rows.Length -ne 459){throw 'incomplete'}
+            if($variant -eq 'split'){$control=$rows -join "`n"}elseif(($rows -join "`n") -cne $control){throw 'endpoint mismatch'}
+            Write-Output "SIEVE $variant 459 endpoints equal"
+          }
+

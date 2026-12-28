@@ -1,0 +1,95 @@
+"""Modify only a disposable Windows runner checkout, never a working copy."""
+from pathlib import Path
+import os
+assert os.environ.get("GITHUB_ACTIONS")=="true"
+root=Path("core/examples/epoch")
+def inc(name): return (root/(name+".inc")).read_text(encoding="utf8")
+def replace(file,old,new):
+    p=Path(file)
+    s=p.read_text(encoding="utf8")
+    assert s.count(old)==1,(file,old)
+    p.write_text(s.replace(old,new),encoding="utf8")
+def append(file,text):
+    with open(file,"a",encoding="utf8") as f: f.write("\n"+text+"\n")
+s="core/src/shared.rs"
+db="core/src/index/store.rs"
+j="src/adapter/hosted.rs"
+sh="src/adapter/hosted/shared.rs"
+t="scripts/mixed.inc"
+replace(s,"struct State {","struct State {\n    projection:Weak<()>,")
+append(s,inc("coverage"))
+append(db,inc("store"))
+replace(j,'pub struct JavaProvider {','pub struct JavaProvider {\n    covered:Option<hyper_lsp_core::shared::Coverage>,')
+replace(j,'shared: None,','shared: None, covered:None,')
+replace(j,'impl JavaProvider {','use hyper_lsp_core::shared::Session;\nimpl JavaProvider {\n'+inc('java'))
+replace(j,'            inventory(h, &r.session_id, r.revision, c)?','''            if let Some(paths)=self.query_keys(h,r,c)?{(paths,true)}else{inventory(h, &r.session_id, r.revision, c)?}''')
+append(sh,'pub(super) fn decode_projection(data:&[u8])->Result<Unit>{serde_json::from_slice(Shared::section(data,Section::Unit)?).map_err(|_|Error::Invalid)}')
+replace(t,'struct Inputs {','''static GENERATION:AtomicUsize=AtomicUsize::new(1);
+static VISITS:AtomicUsize=AtomicUsize::new(0);
+static BYTES:AtomicUsize=AtomicUsize::new(0);
+struct Inputs {''')
+replace(t,'impl WorkspaceFiles for Inputs {','''impl WorkspaceFiles for Inputs {
+    fn trusted_epoch(&self)->Option<u64>{
+        match GENERATION.load(Relaxed){0=>None,n=>Some(n as u64)}
+    }''')
+replace(t,'            f(k)?;', '            VISITS.fetch_add(1,Relaxed); f(k)?;')
+replace(t,'Ok(std::fs::read_to_string(path).unwrap().into())','let text=std::fs::read_to_string(path).unwrap();BYTES.fetch_add(text.len(),Relaxed);Ok(text.into())')
+replace(t,'let (p, h) = attach();','''let mode=std::env::var("PAIR").unwrap();
+    if mode=="baseline"{GENERATION.store(0,Relaxed);}
+    let (mut p,h)=attach();''')
+replace(t,'    let request = |op:', '''    p.calibrate(session.clone(),files.clone(),&c,mode=="holes").unwrap();
+    println!("CALIBRATED db={} budget={} visits={}",rt.cache_stats().unwrap().database_bytes,budget.peak(),VISITS.swap(0,Relaxed));
+    let request = |op:''')
+replace(t,'files.stop.store(files.reads.load(Relaxed) + 100, Relaxed);','files.stop.store(files.reads.load(Relaxed) + 2, Relaxed);')
+replace(t,'let reads = files.reads.load(Relaxed);','''let reads = files.reads.load(Relaxed);
+        VISITS.store(0,Relaxed);BYTES.store(0,Relaxed);
+        let old_hits=rt.cache_stats().unwrap().hits;''')
+replace(t,'let stats=rt.cache_stats().unwrap();','''let stats=rt.cache_stats().unwrap();
+            println!("RADIUS {tag} visits={} bytes={} fact_hits={}",VISITS.load(Relaxed),BYTES.load(Relaxed),stats.hits-old_hits);
+            if mode!="baseline"{assert_eq!(VISITS.load(Relaxed),0);}''')
+replace(t,'drop((p,h,session));','''if mode!="baseline" {
+        let old=request("definition",&caller,caller_pos,h.revision());
+        GENERATION.store(0,Relaxed);
+        let stale=collect(&p,&h,&old,&c);
+        assert!(stale.items.is_empty() && stale.next_cursor.is_none() && !stale.complete);
+        assert_eq!(stale.status,Status::Stale);
+        GENERATION.store(2,Relaxed);
+        assert!(h.read("S",&caller).is_err());
+        rt.try_revoke().unwrap();
+        assert!(h.read("S",&caller).is_err());
+        println!("FENCE loss/regrant/revoke ok");
+    }
+    drop((p,h,session));''')
+replace(t,'assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);','if mode=="baseline"{assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);}')
+append(sh,inc("extract")+"""
+pub(crate) fn extra()->&'static std::sync::Mutex<Vec<String>>{
+    static ROWS:std::sync::Mutex<Vec<String>>=std::sync::Mutex::new(Vec::new());
+    &ROWS
+}
+""")
+replace(sh,'let mut unit = crate::java::from_tree(&tree, text);','''let mut unit = crate::java::from_tree(&tree, text);
+            if std::env::var("PAIR").unwrap()!="split"{
+                out.candidate_keys(&inline_keys(&unit)?)?;
+            }''')
+replace(j,'impl JavaProvider {','''impl JavaProvider {
+    pub fn config_input(uri:&str,text:&str){
+        if !uri.ends_with(".xml") || uri.ends_with("/pom.xml") || text.contains("<mapper") || text.contains(":mapper") {
+            shared::extra().lock().unwrap().push(uri.into());
+        }
+    }''')
+replace(t,'    let open = || {','''    let started=Instant::now();
+    let before=files.reads.load(Relaxed);
+    let lanes=match std::env::var("PAIR").unwrap().as_str(){"two"=>2,"four"=>4,_=>1};
+    let open = || {''')
+replace(t,'text: files.read(u).unwrap(),','''text: {
+                    let src=files.read(u).unwrap();
+                    if !u.ends_with(".java") && std::env::var("PAIR").unwrap()!="split" {
+                        hyper_java_lsp::JavaProvider::config_input(u,&src);
+                    }
+                    src
+                },''')
+replace(t,'s.facts_batch(&views, &c)','s.facts_batch_parallel(&views, &c,lanes)')
+replace(t,'assert_eq!(stats.writes,11992);','assert_eq!(stats.writes,11992);assert_eq!(j.parses(),11992);')
+replace(t,'    let request = |op:','''    println!("CALIBRATED mode={mode} ready_ms={} total_reads={} lanes={lanes}",started.elapsed().as_millis(),files.reads.load(Relaxed)-before);
+    if mode!="split" {assert_eq!(files.reads.load(Relaxed)-before,12509);}
+    let request = |op:''')

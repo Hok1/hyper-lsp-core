@@ -30,6 +30,12 @@ pub struct CacheStats {
     pub database_limit: u64,
 }
 
+pub(crate) enum Read {
+    Hit(Vec<u8>, Lease),
+    Deferred(usize),
+    Miss,
+}
+
 pub(crate) struct Store {
     index: Index,
     domain: [u8; 32],
@@ -274,27 +280,54 @@ impl Store {
         ];
         digest(parts.as_flattened())
     }
-    // Size the lease before materializing the BLOB. The subsequent load still
-    // checks the bound, current identity, source and payload checksum.
-    pub(crate) fn payload_len(
-        &self,
+    // One page of spare memory buys a single seek for small hits. SQLite
+    // steps before get_ref, so CASE must keep larger BLOBs out of the result.
+    // NULL forces the size-only path even for empty payloads under pressure.
+    pub(crate) fn read_small(
+        &mut self,
+        budget: &Budget,
         id: &Analysis,
         uri: &str,
         source: &[u8; 32],
-    ) -> Result<Option<usize>> {
-        Ok(self
-            .index
-            .0
-            .prepare_cached(
-                "SELECT length(payload) FROM shared_facts_v1
-            WHERE uri=?1 AND provider=?2 AND version=?3 AND config=?4 AND source=?5
-            AND length(checksum)=32",
-            )?
-            .query_row(
-                params![uri, id.provider, id.version, id.config, source.as_slice()],
-                |r| r.get(0),
-            )
-            .optional()?)
+    ) -> Result<Read> {
+        const WINDOW: usize = 8192;
+        let header = std::mem::size_of::<crate::shared::Facts>();
+        let lease = (budget.capacity() - budget.in_use() >= WINDOW + header)
+            .then(|| budget.reserve_spare(WINDOW + header).ok())
+            .flatten();
+        let mut stmt = self.index.0.prepare_cached(
+            "SELECT CASE WHEN length(payload)<=?6 THEN payload ELSE length(payload) END,
+                    CASE WHEN length(payload)<=?6 THEN checksum END
+             FROM shared_facts_v1
+             WHERE uri=?1 AND provider=?2 AND version=?3 AND config=?4 AND source=?5
+             AND typeof(payload)='blob' AND typeof(checksum)='blob' AND length(checksum)=32",
+        )?;
+        let mut rows = stmt.query(params![
+            uri,
+            id.provider,
+            id.version,
+            id.config,
+            source.as_slice(),
+            lease.as_ref().map(|_| WINDOW)
+        ])?;
+        let Some(row) = rows.next()? else {
+            self.stats.misses += 1;
+            return Ok(Read::Miss);
+        };
+        let rusqlite::types::ValueRef::Blob(payload) = row.get_ref(0)? else {
+            return Ok(Read::Deferred(row.get(0)?));
+        };
+        let mut lease = lease.ok_or(Error::BudgetExceeded)?;
+        lease.reduce_to(header + payload.len())?;
+        if self.checksum(id, uri, source, payload)?.as_slice()
+            != row.get_ref(1)?.as_blob().map_err(|_| Error::Invalid)?
+        {
+            self.stats.last_error = Some(Error::Invalid);
+            self.stats.misses += 1;
+            return Ok(Read::Miss);
+        }
+        self.stats.hits += 1;
+        Ok(Read::Hit(payload.to_vec(), lease))
     }
     fn lookup(
         &self,
@@ -338,9 +371,10 @@ impl Store {
         uri: &str,
         source: &[u8; 32],
     ) -> Result<Option<(Vec<u8>, Lease)>> {
-        let Some(len) = self.payload_len(id, uri, source)? else {
-            self.stats.misses += 1;
-            return Ok(None);
+        let len = match self.read_small(budget, id, uri, source)? {
+            Read::Hit(data, lease) => return Ok(Some((data, lease))),
+            Read::Miss => return Ok(None),
+            Read::Deferred(len) => len,
         };
         let bytes = len
             .checked_add(std::mem::size_of::<crate::shared::Facts>())

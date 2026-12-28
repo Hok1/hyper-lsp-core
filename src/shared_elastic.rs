@@ -187,16 +187,24 @@ impl State {
         let mut max = analyzer.bytes.saturating_sub(header);
         let elastic = matches!(analyzer.extract, Extraction::Elastic(_));
         if elastic {
-            match store.payload_len(&analyzer.id, uri, source) {
-                Ok(Some(len)) => {
+            use crate::index::store::Read;
+            match store.read_small(budget, &analyzer.id, uri, source) {
+                Ok(Read::Hit(data, held)) => {
+                    *lease = held;
+                    return Ok(Some(data));
+                }
+                Ok(Read::Miss) => return Ok(None),
+                Ok(Read::Deferred(len)) => {
                     max = len;
                     *lease = self.reserve(
                         budget,
                         header.checked_add(len).ok_or(Error::BudgetExceeded)?,
                     )?;
                 }
-                Ok(None) => {}
-                Err(e) => store.record(e),
+                Err(e) => {
+                    store.record(e);
+                    return Ok(None);
+                }
             }
         }
         let data = self

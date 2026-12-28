@@ -96,5 +96,15 @@
     "boundary": "managed_projection_admits_overflow_pages_and_expires_on_legacy_replace",
     "path": "src/index/store.rs",
     "statement": "let local = (page - 12) * 64 / 255 - 23;"
+  },
+  {
+    "rule": "disposable-segment",
+    "scope": "Isolated benchmark",
+    "unit": "document IDs per index segment",
+    "basis": "Match batch locality",
+    "effect": "Search all segments, no document cap",
+    "boundary": "Hadoop 459 endpoints",
+    "path": "src/index/store.rs",
+    "statement": "let mut key=tx.prepare_cached(\"INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING\")?;"
   }
 ]

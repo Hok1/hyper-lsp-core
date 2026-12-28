@@ -18,28 +18,18 @@ pub(super) struct Frames {
 impl Frames {
     pub(super) fn next(&mut self, input: &mut impl BufRead) -> io::Result<Message> {
         let size = length(input)?;
-        // Keep ordinary requests and cancellation notifications independent of
-        // this gate. Only one large message may wait for the worker at a time.
-        let permit = if size > QUEUE_THRESHOLD {
-            if let Some(rx) = self.previous_large.take() {
-                let _ = rx.recv();
-            }
-            let (tx, rx) = mpsc::channel();
-            self.previous_large = Some(rx);
-            Some(tx)
-        } else {
-            None
-        };
-        let mut body = input.take(size);
-        let value = serde_json::from_reader(BufReader::new(Checked {
-            body: &mut body,
+        let mut checked = Checked {
+            body: input.take(size),
             cost: Cost::default(),
-        }))?;
+            previous_large: &mut self.previous_large,
+            permit: None,
+        };
+        let value = serde_json::from_reader(BufReader::new(&mut checked))?;
         // A complete JSON value followed by premature EOF is still truncated.
-        if body.limit() != 0 {
+        if checked.body.limit() != 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok((value, crate::Cancellation::default(), permit))
+        Ok((value, crate::Cancellation::default(), checked.permit))
     }
 }
 
@@ -71,7 +61,9 @@ fn length(input: &mut impl BufRead) -> io::Result<u64> {
         .ok_or(io::ErrorKind::InvalidData.into())
 }
 
-struct Checked<R> {
+struct Checked<'a, R> {
+    previous_large: &'a mut Option<mpsc::Receiver<()>>,
+    permit: Option<mpsc::Sender<()>>,
     body: R,
     cost: Cost,
 }
@@ -83,10 +75,26 @@ struct Cost {
     bytes: u64,
 }
 
-impl<R: Read> Read for Checked<R> {
+impl<R: Read> Read for Checked<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.body.read(buf)?;
-        self.cost.account(&buf[..n])?;
+        self.cost.account(&buf[..n]);
+        if n != 0 && self.cost.bytes > QUEUE_THRESHOLD {
+            // Do not trust Content-Length as a measure of JSON expansion.
+            // Gate only expensive messages. The worker drops the sender as
+            // soon as it takes the preceding message, before provider work.
+            if self.permit.is_none() {
+                if let Some(rx) = self.previous_large.take() {
+                    let _ = rx.recv();
+                }
+                let (tx, rx) = mpsc::channel();
+                *self.previous_large = Some(rx);
+                self.permit = Some(tx);
+            }
+            if self.cost.bytes > available()? {
+                return Err(io::ErrorKind::OutOfMemory.into());
+            }
+        }
         Ok(n)
     }
 }
@@ -94,7 +102,7 @@ impl<R: Read> Read for Checked<R> {
 impl Cost {
     // Estimate headroom for text copies and growing containers. Count structure
     // outside strings only: punctuation inside source is ordinary text.
-    fn account(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn account(&mut self, bytes: &[u8]) {
         let mut slots = 0u64;
         for &byte in bytes {
             if self.escape {
@@ -111,10 +119,6 @@ impl Cost {
             .bytes
             .saturating_add((bytes.len() as u64).saturating_mul(2))
             .saturating_add(slots.saturating_mul(2 * size_of::<Value>() as u64));
-        if !bytes.is_empty() && self.bytes > QUEUE_THRESHOLD && self.bytes > available()? {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        Ok(())
     }
 }
 

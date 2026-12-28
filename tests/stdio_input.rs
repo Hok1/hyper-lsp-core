@@ -211,3 +211,63 @@ fn two_dense_short_arrays_do_not_both_queue_behind_a_busy_query() {
     )
     .unwrap();
 }
+
+#[test]
+fn large_overlay_is_released_on_cancel_then_exit_or_truncated_disconnect() {
+    use std::time::{Duration, Instant};
+    struct Pending;
+    impl LanguageProvider for Pending {
+        fn describe(&self) -> Description {
+            Tail.describe()
+        }
+        fn attach(&self, _: &str, _: Value, _: usize) -> Result<Handle> {
+            unreachable!()
+        }
+        fn query(&self, h: &Handle, q: &Request, c: &Cancellation, send: &mut dyn FnMut(Page)) {
+            assert!(h.read(&q.session_id, URI).unwrap().text.len() > 2 * 1024 * 1024);
+            let start = Instant::now();
+            while !c.cancelled() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            assert!(c.cancelled());
+            send(q.page(Status::Cancelled, vec![]));
+        }
+    }
+    for disconnect in [false, true] {
+        let mut input = init();
+        push(
+            &mut input,
+            json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":URI,"version":1,"text":source("first")}}}),
+        );
+        push(
+            &mut input,
+            json!({"jsonrpc":"2.0","method":"textDocument/definition","id":2,"params":{"textDocument":{"uri":URI},"position":{"line":2,"character":0}}}),
+        );
+        if disconnect {
+            input.extend_from_slice(b"Content-Length: 4000000000\r\n\r\n{}");
+        } else {
+            push(
+                &mut input,
+                json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}),
+            );
+            push(
+                &mut input,
+                json!({"jsonrpc":"2.0","method":"shutdown","id":3}),
+            );
+            push(&mut input, json!({"jsonrpc":"2.0","method":"exit"}));
+        }
+        let h = conformance::fixture_host().1;
+        let mut out = vec![];
+        let result = protocol::serve(&Pending, &h, "S1", input.as_slice(), &mut out);
+        if disconnect {
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        } else {
+            result.unwrap();
+        }
+        assert!(String::from_utf8(out).unwrap().contains("\"code\":-32800"));
+        assert!(matches!(h.read("S1", URI), Err(Error::Missing)));
+    }
+}

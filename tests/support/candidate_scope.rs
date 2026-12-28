@@ -1,10 +1,29 @@
 use super::*;
+const REFERENCE: [u8; 32] = [
+    47, 31, 33, 226, 34, 79, 94, 15, 22, 141, 67, 5, 87, 98, 242, 112, 49, 36, 17, 183, 57, 208,
+    149, 247, 133, 61, 97, 75, 207, 54, 89, 85,
+];
+const OTHER: [u8; 32] = [
+    217, 41, 138, 16, 209, 176, 115, 88, 55, 220, 75, 216, 93, 172, 100, 27, 15, 60, 239, 39, 164,
+    126, 93, 83, 165, 79, 47, 63, 91, 47, 207, 250,
+];
 
 struct Inventory {
+    tail: bool,
     epoch: AtomicUsize,
     visits: AtomicUsize,
 }
 impl WorkspaceFiles for Inventory {
+    fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+        if self.tail && u == X {
+            return Ok(None);
+        }
+        Ok(Some(if (self.tail && u == Y) || (!self.tail && u == X) {
+            OTHER
+        } else {
+            REFERENCE
+        }))
+    }
     fn trusted_epoch(&self) -> Option<u64> {
         match self.epoch.load(Ordering::Acquire) {
             0 => None,
@@ -46,6 +65,7 @@ fn ready_candidates_keep_drafts_and_require_language_proof() {
     }])
     .unwrap();
     let files = Arc::new(Inventory {
+        tail: false,
         epoch: 1.into(),
         visits: 0.into(),
     });
@@ -193,6 +213,7 @@ fn proven_stream_keeps_all_455_targets_and_unprojected_holes() {
         s.facts_batch(&views, &c).unwrap();
     }
     let files = Arc::new(Inventory {
+        tail: true,
         epoch: 1.into(),
         visits: 0.into(),
     });
@@ -258,18 +279,12 @@ fn released_scope_rechecks_verified_content_and_never_trusts_legacy_manifest() {
         fn confirmed_digest(&self, uri: &str) -> Result<Option<[u8; 32]>> {
             // Known-answer SHA-256 of "other", "added" and "R/m".
             Ok(Some(match self.read(uri)?.as_ref() {
-                "other" => [
-                    217, 41, 138, 16, 209, 176, 115, 88, 55, 220, 75, 216, 93, 172, 100, 27, 15,
-                    60, 239, 39, 164, 126, 93, 83, 165, 79, 47, 63, 91, 47, 207, 250,
-                ],
+                "other" => OTHER,
                 "added" => [
                     39, 155, 138, 96, 244, 68, 250, 139, 98, 117, 104, 124, 231, 228, 67, 99, 217,
                     127, 114, 248, 142, 74, 50, 133, 186, 240, 217, 237, 129, 46, 64, 97,
                 ],
-                _ => [
-                    47, 31, 33, 226, 34, 79, 94, 15, 22, 141, 67, 5, 87, 98, 242, 112, 49, 36, 17,
-                    183, 57, 208, 149, 247, 133, 61, 97, 75, 207, 54, 89, 85,
-                ],
+                _ => REFERENCE,
             }))
         }
     }
@@ -350,6 +365,7 @@ fn missing_or_mutated_key_cannot_exclude_a_target() {
         s.facts_batch(&[s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()], &c)
             .unwrap();
         let h = s.handle_with_files(Arc::new(Inventory {
+            tail: false,
             epoch: 1.into(),
             visits: 0.into(),
         }));
@@ -420,10 +436,7 @@ fn resident_content_cannot_override_a_conflicting_inventory_stamp() {
             Ok("R/m".into())
         }
         fn confirmed_digest(&self, _: &str) -> Result<Option<[u8; 32]>> {
-            Ok(Some([
-                47, 31, 33, 226, 34, 79, 94, 15, 22, 141, 67, 5, 87, 98, 242, 112, 49, 36, 17, 183,
-                57, 208, 149, 247, 133, 61, 97, 75, 207, 54, 89, 85,
-            ]))
+            Ok(Some(REFERENCE))
         }
     }
     let dir = CacheDir::new();
@@ -444,4 +457,112 @@ fn resident_content_cannot_override_a_conflicting_inventory_stamp() {
         Err(Error::Stale)
     ));
     assert_eq!(h.revision(), u64::MAX);
+}
+
+#[test]
+fn trusted_first_and_repeat_do_not_revisit_unrelated_inventory() {
+    struct Graph {
+        n: usize,
+        visits: AtomicUsize,
+        reads: AtomicUsize,
+    }
+    const TAIL: &str = "file:///fixture/z";
+    impl WorkspaceFiles for Graph {
+        fn trusted_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            for i in 0..self.n {
+                self.visits.fetch_add(1, Ordering::Relaxed);
+                f(&format!("{ROOT}a{i:05}"))?;
+            }
+            self.visits.fetch_add(1, Ordering::Relaxed);
+            f(TAIL)
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(if u == TAIL { "R/m" } else { "other" }.into())
+        }
+        fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            Ok(Some(if u == TAIL { REFERENCE } else { OTHER }))
+        }
+    }
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(5_000_000));
+    let rt = Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
+    let id = key("inventory");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let mut from = 0;
+    for n in [100, 10000] {
+        let paths = (from..n)
+            .map(|i| format!("{ROOT}a{i:05}"))
+            .chain(std::iter::once(TAIL.into()))
+            .collect::<Vec<_>>();
+        for batch in paths.chunks(32) {
+            rt.apply(
+                &batch
+                    .iter()
+                    .map(|u| save(u, if u == TAIL { "R/m" } else { "other" }))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let views = batch
+                .iter()
+                .map(|u| s.view(&id, u).unwrap())
+                .collect::<Vec<_>>();
+            s.facts_batch(&views, &c).unwrap();
+            rt.release_saved(
+                &s,
+                s.revision(),
+                &batch.iter().map(String::as_str).collect::<Vec<_>>(),
+                &c,
+            )
+            .unwrap();
+        }
+        from = n;
+        let files = Arc::new(Graph {
+            n,
+            visits: 0.into(),
+            reads: 0.into(),
+        });
+        let h = s.handle_with_files(files.clone());
+        let before = budget.in_use();
+        let scope = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
+        let keys = ["R/m".into()];
+        for pass in 0..2 {
+            let t = std::time::Instant::now();
+            let q = CandidateQuery {
+                session: "s",
+                revision: h.revision(),
+                analysis: &id,
+                proven_keys: Some(&keys),
+            };
+            let mut result = vec![];
+            assert!(
+                h.visit_candidates(&scope, q, &c, &mut |u| {
+                    result.push(u.to_string());
+                    Ok(())
+                })
+                .unwrap()
+            );
+            assert_eq!(result, [TAIL]);
+            let pair = h.read_cached_facts("s", &id, &result[0], &c).unwrap();
+            assert_eq!(pair.facts.as_ref().unwrap().as_slice(), b"unit");
+            assert_eq!(files.visits.load(Ordering::Relaxed), n + 1);
+            assert_eq!(files.reads.swap(0, Ordering::Relaxed), result.len());
+            println!(
+                "candidate n={n} pass={pass} time_us={} uri_visits=0 source_calls={} source_bytes={} proof_plus_hit={}",
+                t.elapsed().as_micros(),
+                result.len(),
+                pair.snapshot.text.len(),
+                budget.in_use() - before
+            );
+        }
+    }
 }

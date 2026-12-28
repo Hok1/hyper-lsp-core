@@ -1,0 +1,98 @@
+name: Disposable complete v11 measurement
+on:
+  push:
+    branches: [bench/hadoop-whole]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: 2bdbebb73550b4ea9129c234fe7e77694c76b299
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/hyper-java-lsp
+          ref: 744927590afc8801fd43bfab9d65433dd304cf27
+          path: runner
+          persist-credentials: false
+          sparse-checkout: scripts
+      - run: |
+          foreach($f in @("mixed.inc","memory.ps1","scale_sources.py")){Copy-Item "runner/scripts/$f" scripts/ -Force}
+          cargo fetch --locked
+          if ($LASTEXITCODE){exit 1}
+          Add-Content Cargo.toml @('','[patch."https://github.com/Hok1/hyper-lsp-core"]','hyper-lsp-core = {path="core"}')
+          cargo metadata --offline --format-version 1 | Out-Null
+          if ($LASTEXITCODE){exit 1}
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+        with:
+          repository: apache/hadoop
+          ref: 4d7825309348956336b8f06a08322b78422849b1
+          path: target/real/hadoop
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            **/*.java
+            **/*.xml
+            **/application*.properties
+            **/application*.yml
+            **/application*.yaml
+      - run: python -I scripts/scale_sources.py hadoop
+      - run: Copy-Item scripts/mixed.inc tests/mixed.rs
+      - name: Sequential public-provider workload
+        shell: pwsh
+        run: |
+          ./scripts/memory.ps1
+          $ErrorActionPreference='Stop'
+          $test=Get-Content tests/mixed.rs -Raw
+          $test=$test.Replace('let page = collect(p, h, &r, &c);','let page = collect(p, h, &r, &c); println!("POST tag={tag} held={} peak={} denials={}",budget.in_use(),budget.peak(),budget.denials());')
+          Set-Content tests/mixed.rs $test -Encoding utf8NoBOM
+          foreach($rev in @('raw')){
+            Write-Output "VARIANT $rev"
+            if ((Get-Item $env:TEMP).PSDrive.Free -lt 6GB){throw 'insufficient disposable space'}
+            # Only in this runner's unshipped copy. Keep the global memory budget.
+            $path='core/src/index/store.rs'
+            $sql=Get-Content $path -Raw
+            $new=$sql.Replace('index.limit_bytes(disk / 3)?;', 'index.limit_bytes(800_000_000)?;')
+            if($new -ceq $sql){throw 'unexpected baseline'}
+            Set-Content $path $new -NoNewline -Encoding utf8NoBOM
+            $path='core/src/index.rs'
+            $sql=Get-Content $path -Raw
+            $new=$sql.Replace('index.limit_bytes(PROJECT_BYTES)?;', 'index.limit_bytes(if shared_facts {800_000_000} else {PROJECT_BYTES})?;')
+            if($new -ceq $sql){throw 'unexpected open'}
+            Set-Content $path $new -NoNewline -Encoding utf8NoBOM
+            $meta=cargo metadata --format-version 1 --offline | ConvertFrom-Json
+            if ($LASTEXITCODE){exit 1}
+            $resolved=@($meta.packages|Where-Object name -eq 'hyper-lsp-core')
+            if($resolved.Count -ne 1 -or $resolved[0].source){throw 'not local Core'}
+          $events=cargo test --release --locked --offline -j1 --features persistent --test mixed --no-run --message-format=json
+          if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
+          $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'mixed'}).executable
+          $failures=0
+          foreach ($side in 'hadoop') {
+            $env:CASE=$side
+            $p=Start-Process -FilePath $exe -ArgumentList 'scale','--exact','--nocapture' -PassThru -NoNewWindow
+            $ws=0L
+            $private=0L
+            $cpu=0
+            while(!$p.HasExited){
+              $p.Refresh()
+              $ws=[Math]::Max($ws,$p.PeakWorkingSet64)
+              $private=[Math]::Max($private,[JavaMemory]::PrivateWorkingSet($p.Handle))
+              $cpu=[Math]::Max([double]$cpu,[double]$p.TotalProcessorTime.TotalMilliseconds)
+              Start-Sleep -Milliseconds 15
+            }
+            $p.WaitForExit()
+            Write-Output "MIX $side ws=$ws pws=$private cpu_ms=$cpu exit=$($p.ExitCode)"
+            if ($p.ExitCode){$failures++} else { python -I core/examples/plain_layout.py $p.Id $rev; if ($LASTEXITCODE){exit 1} }
+          }
+          if ($failures){throw 'measurement incomplete'}
+          }

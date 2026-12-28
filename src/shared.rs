@@ -20,11 +20,16 @@ pub struct Analysis {
     pub version: u32,
     pub config: String,
 }
+#[cfg(all(windows, feature = "sqlite"))]
+#[path = "shared_candidates.rs"]
+mod candidates;
 #[path = "shared_elastic.rs"]
 mod elastic;
 #[cfg(all(windows, feature = "sqlite"))]
 #[path = "shared_parallel.rs"]
 mod parallel;
+#[cfg(all(windows, feature = "sqlite"))]
+pub use candidates::{CandidateQuery, CandidateScope};
 use elastic::Extraction;
 #[cfg(all(windows, feature = "sqlite"))]
 struct Pending {
@@ -36,6 +41,8 @@ type Pending = [u8; 32];
 pub use elastic::FactWriter;
 type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;
 struct Analyzer {
+    #[cfg(all(windows, feature = "sqlite"))]
+    writes: std::sync::atomic::AtomicU64,
     id: Analysis,
     bytes: usize,
     extract: Extraction,
@@ -507,7 +514,13 @@ impl Runtime {
         state.slots.retain(|(p, _, _), _| p != &id.provider);
         let previous = state.analyzers.insert(
             id.provider.clone(),
-            Arc::new(Analyzer { id, bytes, extract }),
+            Arc::new(Analyzer {
+                id,
+                bytes,
+                extract,
+                #[cfg(all(windows, feature = "sqlite"))]
+                writes: 0.into(),
+            }),
         );
         drop(state);
         drop(previous);
@@ -697,6 +710,7 @@ impl Session {
                 return Err(e);
             }
             for (i, _) in staged {
+                state.analyzers[&views[i].key.0].committed();
                 let slot = state.slots.get_mut(&views[i].key).unwrap();
                 slot.memory_only = false;
                 slot.facts = Some(results[i].clone());
@@ -842,6 +856,8 @@ impl Session {
                 }
                 store.record(e);
                 state.slots.get_mut(&view.key).unwrap().memory_only = true;
+            } else {
+                analyzer.committed();
             }
         }
         state.slots.get_mut(&view.key).unwrap().facts = Some(facts.clone());
@@ -954,6 +970,12 @@ impl HostServices for Session {
 /// strict lexical order. Reject unknown paths and changed sources on read.
 /// Invalidate the binding on permission, manifest or source changes.
 pub trait WorkspaceFiles: Send + Sync {
+    /// SHA-256 over exact saved UTF-8 bytes confirmed in this trusted epoch.
+    /// Never infer from metadata. Missing evidence keeps this file in every plan.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn confirmed_digest(&self, _uri: &str) -> Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
     fn visit(&self, cancel: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>)
     -> Result<()>;
     fn read(&self, uri: &str) -> Result<Arc<str>>;
@@ -983,6 +1005,8 @@ pub struct CachedSnapshot {
     _source: Lease,
 }
 struct BoundFiles {
+    #[cfg(all(windows, feature = "sqlite"))]
+    binding: Arc<()>,
     session: Arc<Session>,
     revision: u64,
     epoch: Option<u64>,
@@ -1001,6 +1025,8 @@ impl Session {
         crate::Handle {
             workspace: self.rt.scope.clone(),
             host: Arc::new(BoundFiles {
+                #[cfg(all(windows, feature = "sqlite"))]
+                binding: Arc::new(()),
                 session: self.clone(),
                 revision,
                 epoch,
@@ -1131,13 +1157,12 @@ impl BoundFiles {
         if missed {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
-            if let Some(store) = state.store.as_mut()
-                && let Err(e) = store.save_rows([(id, uri, &source, data.as_slice(), None)], c)
-            {
-                if e == Error::Cancelled {
-                    return Err(e);
+            if let Some(store) = state.store.as_mut() {
+                match store.save_rows([(id, uri, &source, data.as_slice(), None)], c) {
+                    Ok(()) => analyzer.committed(),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(e) => store.record(e),
                 }
-                store.record(e);
             }
         }
         let facts = Arc::new(Facts {
@@ -1243,6 +1268,25 @@ impl BoundFiles {
     }
 }
 impl HostServices for BoundFiles {
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_candidates(
+        &self,
+        session: &str,
+        analysis: &Analysis,
+        c: &Cancellation,
+    ) -> Result<Option<CandidateScope>> {
+        self.calibrate(session, analysis, c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn visit_candidates(
+        &self,
+        scope: &CandidateScope,
+        query: CandidateQuery<'_>,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<bool> {
+        self.select(scope, query, c, visit)
+    }
     #[cfg(all(windows, feature = "sqlite"))]
     fn read_cached_facts(
         &self,

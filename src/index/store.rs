@@ -463,6 +463,9 @@ impl Store {
                     CREATE TABLE IF NOT EXISTS candidate_lookup(
                     segment INTEGER NOT NULL,k TEXT NOT NULL,id INTEGER NOT NULL,PRIMARY KEY(segment,k,id)) WITHOUT ROWID;
                     CREATE INDEX IF NOT EXISTS by_doc ON candidate_lookup(id);
+                    CREATE TABLE IF NOT EXISTS candidate_check(id INTEGER PRIMARY KEY, seal BLOB NOT NULL);
+                    CREATE TRIGGER IF NOT EXISTS expire_seal AFTER DELETE ON candidate_doc BEGIN
+                    DELETE FROM candidate_check WHERE id=OLD.id; END;
                     CREATE TRIGGER IF NOT EXISTS expire_before_write BEFORE INSERT ON shared_facts_v1 BEGIN
                     DELETE FROM candidate_lookup WHERE id=(SELECT id FROM candidate_doc WHERE uri=NEW.uri AND provider=NEW.provider);
                     DELETE FROM candidate_doc WHERE uri=NEW.uri AND provider=NEW.provider; END;
@@ -476,7 +479,7 @@ impl Store {
                 if cancel.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                insert.execute(params![
+                require_insert(insert.execute(params![
                     uri,
                     id.provider,
                     id.version,
@@ -484,18 +487,26 @@ impl Store {
                     source.as_slice(),
                     data,
                     checksum.as_slice()
-                ])?;
+                ])?)?;
                 if let Some(keys) = keys {
-                    tx.prepare_cached("INSERT INTO candidate_doc(uri,provider) VALUES(?,?)")?
-                        .execute(params![uri, id.provider])?;
+                    require_insert(
+                        tx.prepare_cached("INSERT INTO candidate_doc(uri,provider) VALUES(?,?)")?
+                            .execute(params![uri, id.provider])?,
+                    )?;
                     let doc = tx.last_insert_rowid();
                     let mut key=tx.prepare_cached("INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING")?;
+                    let mut seal = candidate_binding(&self.domain, id, uri, source, &checksum)?;
                     for k in keys {
                         if cancel.cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        key.execute(params![k, doc])?;
+                        require_insert(key.execute(params![k, doc])?)?;
+                        seal = extend_projection(seal, k)?;
                     }
+                    require_insert(
+                        tx.prepare_cached("INSERT INTO candidate_check(id,seal) VALUES(?,?)")?
+                            .execute(params![doc, seal.as_slice()])?,
+                    )?;
                 }
                 #[cfg(test)]
                 interruption::after_insert();
@@ -508,4 +519,124 @@ impl Store {
         self.stats.writes += count as u64;
         Ok(())
     }
+}
+
+// Coverage is valid only while the same durable rows exist. Invalidations
+// advance the session revision; other writers can also replace a projected row.
+impl Store {
+    pub(crate) fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .index
+            .0
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?)
+    }
+    pub(crate) fn projections_available(&self) -> Result<bool> {
+        Ok(self.index.0.query_row("SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('candidate_doc','candidate_lookup','candidate_check')",[],|r|r.get(0))?)
+    }
+    pub(crate) fn projected_document(
+        &self,
+        id: &Analysis,
+        uri: &str,
+        source: &[u8; 32],
+        cancel: &Cancellation,
+    ) -> Result<Option<u64>> {
+        let row=self.index.0.prepare_cached("SELECT d.id,f.checksum,c.seal FROM candidate_doc d JOIN shared_facts_v1 f USING(uri,provider) JOIN candidate_check c ON c.id=d.id
+            WHERE d.uri=? AND d.provider=? AND f.version=? AND f.config=? AND f.source=? AND length(f.checksum)=32 AND length(c.seal)=32")?
+            .query_row(params![uri,id.provider,id.version,id.config,source.as_slice()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,[u8;32]>(1)?,r.get::<_,[u8;32]>(2)?))).optional()?;
+        let Some((doc, checksum, expected)) = row else {
+            return Ok(None);
+        };
+        let binding = candidate_binding(&self.domain, id, uri, source, &checksum)?;
+        let actual = projection_digest(&self.index.0, doc, binding, cancel)?;
+        Ok((actual == expected && doc > 0).then_some(doc as u64))
+    }
+    pub(crate) fn matching_documents(
+        &self,
+        segment: u64,
+        keys: &[String],
+        cancel: &Cancellation,
+    ) -> Result<u32> {
+        let mut mask = 0;
+        let mut stmt = self
+            .index
+            .0
+            .prepare_cached("SELECT id FROM candidate_lookup WHERE segment=? AND k=?")?;
+        for key in keys {
+            if cancel.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            for row in stmt.query_map(params![segment, key], |r| r.get::<_, u64>(0))? {
+                let id = row?;
+                if id / 32 != segment {
+                    return Err(Error::Invalid);
+                }
+                mask |= 1u32 << (id % 32);
+            }
+        }
+        Ok(mask)
+    }
+    pub(crate) fn candidate_uri(&self, doc: u64, provider: &str) -> Result<String> {
+        Ok(self
+            .index
+            .0
+            .prepare_cached("SELECT uri FROM candidate_doc WHERE id=? AND provider=?")?
+            .query_row(params![doc, provider], |r| r.get(0))?)
+    }
+}
+
+// Recompute the exact ordered key set at calibration, not during each query.
+// Include the saved identity as well as the payload checksum. A #37 row
+// without a seal must stay in the unconditional set.
+fn candidate_binding(
+    domain: &[u8; 32],
+    id: &Analysis,
+    uri: &str,
+    source: &[u8; 32],
+    checksum: &[u8; 32],
+) -> Result<[u8; 32]> {
+    digest(
+        [
+            *domain,
+            digest(uri.as_bytes())?,
+            digest(id.provider.as_bytes())?,
+            digest(&id.version.to_le_bytes())?,
+            digest(id.config.as_bytes())?,
+            *source,
+            *checksum,
+        ]
+        .as_flattened(),
+    )
+}
+fn projection_digest(
+    db: &rusqlite::Connection,
+    doc: i64,
+    mut hash: [u8; 32],
+    cancel: &Cancellation,
+) -> Result<[u8; 32]> {
+    let mut stmt =
+        db.prepare_cached("SELECT segment,k FROM candidate_lookup WHERE id=? ORDER BY segment,k")?;
+    let mut keys = stmt.query([doc])?;
+    while let Some(row) = keys.next()? {
+        if cancel.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if row.get::<_, i64>(0)? != doc / i64::from(u32::BITS) {
+            return Err(Error::Invalid);
+        }
+        let key = row.get_ref(1)?.as_str().map_err(|_| Error::Invalid)?;
+        hash = extend_projection(hash, key)?;
+    }
+    Ok(hash)
+}
+
+fn extend_projection(hash: [u8; 32], key: &str) -> Result<[u8; 32]> {
+    digest([hash, digest(key.as_bytes())?].as_flattened())
+}
+
+fn require_insert(changes: usize) -> Result<()> {
+    if changes != 1 {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }

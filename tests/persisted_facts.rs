@@ -2538,3 +2538,6 @@ fn inline_segments_preserve_tail_and_expire_only_the_replaced_file() {
         "same"
     );
 }
+
+#[path = "support/candidate_scope.rs"]
+mod candidate_scope;

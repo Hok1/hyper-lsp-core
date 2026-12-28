@@ -71,9 +71,7 @@ PRAGMA user_version=1;",
         }
         refresh_derived(&tx, current(&tx)?, &Cancellation::default())?;
         tx.commit()?;
-        let mut index = Self(db, lock);
-        index.limit_bytes(PROJECT_BYTES)?;
-        Ok(index)
+        Ok(Self(db, lock))
     }
     pub fn snapshot(&self) -> Result<ReadSnapshot<'_>> {
         let tx = self.0.unchecked_transaction()?;

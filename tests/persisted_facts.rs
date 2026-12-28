@@ -602,7 +602,7 @@ fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
     let p = key("java");
     let c = Cancellation::default();
     for pass in 0..2 {
-        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000).unwrap();
+        let rt = Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
         let n = calls.clone();
         rt.install(p.clone(), 550_000, move |_, _, _| {
             n.fetch_add(1, Ordering::SeqCst);

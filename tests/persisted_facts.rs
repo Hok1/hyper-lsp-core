@@ -617,7 +617,7 @@ fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
                 .unwrap();
             let revision = s.revision();
             let views: Vec<_> = uris.iter().map(|u| s.view(&p, u).unwrap()).collect();
-            let results = rt.facts_batch(&views, &c).unwrap();
+            let results = s.facts_batch(&views, &c).unwrap();
             assert_eq!(results.len(), 8);
             assert!(results.iter().all(|f| f.as_slice().len() == 524_288));
             drop((results, views));

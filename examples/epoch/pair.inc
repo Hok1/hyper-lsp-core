@@ -40,7 +40,7 @@ fn paired(){
             let s=rt.session("S").unwrap();
             if pass==0 {
                 for chunk in files.docs.keys().map(String::as_str).collect::<Vec<_>>().chunks(32) {
-                    rt.apply(&chunk.iter().map(|&k|Change::Saved{uri:k.into(),text:files.read(k).unwrap()}).collect::<Vec<_>>()).unwrap();
+                    rt.apply(&chunk.iter().map(|&k|Change::Saved{uri:k.into(),text:Arc::<str>::from(files.read(k).unwrap().as_ref())}).collect::<Vec<_>>()).unwrap();
                     let rev=s.revision();
                     let views=chunk.iter().map(|u|s.view(j.analysis(),u).unwrap()).collect::<Vec<_>>();
                     drop(s.facts_batch(&views,&c).unwrap());drop(views);

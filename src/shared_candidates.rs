@@ -5,6 +5,7 @@ pub struct CandidateScope {
     binding: Weak<()>,
     analysis: Analysis,
     generation: u64,
+    data_version: i64,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
     segments: BTreeMap<u64, (u32, Lease)>,
@@ -50,7 +51,7 @@ impl BoundFiles {
         if self.epoch.is_none() {
             return Ok(None);
         }
-        let generation = {
+        let (generation, data_version) = {
             let state = self.session.rt.state.lock().unwrap();
             self.validate(&state, c)?;
             if !state
@@ -66,7 +67,7 @@ impl BoundFiles {
             if !store.projections_available()? {
                 return Ok(None);
             }
-            store.candidate_generation()
+            (store.candidate_generation(), store.data_version()?)
         };
         let budget = &self.session.rt.budget;
         let header = budget.reserve_spare(
@@ -76,6 +77,7 @@ impl BoundFiles {
             binding: Arc::downgrade(&self.binding),
             analysis: id.clone(),
             generation,
+            data_version,
             segments: BTreeMap::new(),
             unconditional: Vec::new(),
             max_uri: 0,
@@ -93,9 +95,9 @@ impl BoundFiles {
                 }
             };
             let doc = match source {
-                Some(hash) => {
-                    self.current_store(&scope, c, |store| store.projected_document(id, uri, &hash))?
-                }
+                Some(hash) => self.current_store(&scope, c, |store| {
+                    store.projected_document(id, uri, &hash, c)
+                })?,
                 None => None,
             };
             if let Some(doc) = doc {
@@ -112,7 +114,7 @@ impl BoundFiles {
             }
             Ok(())
         })?;
-        self.current_store(&scope, c, |_| Ok(()))?;
+        self.current_store(&scope, c, |store| scope.verify(store))?;
         if scope.segments.is_empty() {
             return Ok(None);
         }
@@ -130,7 +132,7 @@ impl BoundFiles {
                 return Err(Error::Cancelled);
             }
             self.check(q.session)?;
-            self.current_store(scope, c, |_| Ok(()))
+            self.current_store(scope, c, |store| scope.verify(store))
         };
         if c.cancelled() {
             return Err(Error::Cancelled);
@@ -156,10 +158,15 @@ impl BoundFiles {
         }
         let _scratch = self.session.rt.budget.reserve_spare(scope.max_uri)?;
         for (&segment, (allowed, _)) in &scope.segments {
-            check()?;
-            let mut matches = self
-                .current_store(scope, c, |store| store.matching_documents(segment, keys, c))?
-                & *allowed;
+            let mut matches = 0;
+            for group in keys.chunks(u32::BITS as usize) {
+                if c.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                matches |= self.current_store(scope, c, |store| {
+                    store.matching_documents(segment, group, c)
+                })? & *allowed;
+            }
             while matches != 0 {
                 let doc = segment * 32 + u64::from(matches.trailing_zeros());
                 matches &= matches - 1;
@@ -171,5 +178,14 @@ impl BoundFiles {
         }
         check()?;
         Ok(true)
+    }
+}
+
+impl CandidateScope {
+    fn verify(&self, store: &Store) -> Result<()> {
+        if self.data_version != store.data_version()? {
+            return Err(Error::Stale);
+        }
+        Ok(())
     }
 }

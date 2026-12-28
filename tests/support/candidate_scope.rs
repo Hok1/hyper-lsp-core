@@ -788,26 +788,6 @@ fn early_projection_rejects_drafts_and_interrupted_publication() {
     }
 }
 
-// Negative control for the legacy SDK.
-trait BeforeRebind {
-    fn rebind_candidates(
-        &self,
-        session: &str,
-        previous: &CandidateScope,
-        c: &Cancellation,
-    ) -> Result<Option<CandidateScope>>;
-}
-impl BeforeRebind for Handle {
-    fn rebind_candidates(
-        &self,
-        _: &str,
-        _: &CandidateScope,
-        _: &Cancellation,
-    ) -> Result<Option<CandidateScope>> {
-        Ok(None)
-    }
-}
-
 #[test]
 fn edit_rebind_keeps_only_saved_proof_and_includes_every_current_overlay() {
     let dir = CacheDir::new();
@@ -880,4 +860,91 @@ fn edit_rebind_keeps_only_saved_proof_and_includes_every_current_overlay() {
     assert_eq!(run(&clean, &restored).unwrap(), [Y]);
     assert_eq!(files.visits.load(Ordering::Relaxed), 1);
     assert_eq!(rt.cache_stats().unwrap().writes, 2);
+}
+
+#[test]
+fn rebind_fences_attachment_inventory_cancellation_and_saved_mutation() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("rust");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let b = rt.session("b").unwrap();
+    let c = Cancellation::default();
+    s.facts_batch(&[s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()], &c)
+        .unwrap();
+    let inventory = || {
+        Arc::new(Inventory {
+            tail: false,
+            epoch: 1.into(),
+            visits: 0.into(),
+        })
+    };
+    let files = inventory();
+    let bind = || s.handle_with_files(files.clone());
+    let base = bind().prepare_candidates("s", &id, &c).unwrap().unwrap();
+    assert!(bind().rebind_candidates("s", &base, &c).unwrap().is_none());
+    assert!(matches!(
+        b.handle_with_files(files.clone())
+            .rebind_candidates("b", &base, &c),
+        Err(Error::Denied)
+    ));
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    for version in 2..66 {
+        rt.apply(&[Change::Edit {
+            session: "s".into(),
+            document: Document {
+                uri: X.into(),
+                version,
+            },
+            text: format!("module{version}"),
+        }])
+        .unwrap();
+        let h = bind();
+        assert!(matches!(
+            h.rebind_candidates("s", &base, &cancelled),
+            Err(Error::Cancelled)
+        ));
+        assert!(h.rebind_candidates("s", &base, &c).unwrap().is_some());
+    }
+    assert_eq!(files.visits.load(Ordering::Relaxed), 1);
+    assert!(
+        s.handle_with_files(inventory())
+            .rebind_candidates("s", &base, &c)
+            .unwrap()
+            .is_none()
+    );
+    let dirty = bind().prepare_candidates("s", &id, &c).unwrap().unwrap();
+    rt.apply(&[Change::Close {
+        session: "s".into(),
+        uri: X.into(),
+    }])
+    .unwrap();
+    assert!(bind().rebind_candidates("s", &dirty, &c).unwrap().is_none());
+    let h = bind();
+    files.epoch.store(0, Ordering::Release);
+    assert!(matches!(
+        h.rebind_candidates("s", &base, &c),
+        Err(Error::Stale)
+    ));
+    assert!(bind().rebind_candidates("s", &base, &c).unwrap().is_none());
+    files.epoch.store(2, Ordering::Release);
+    assert!(bind().rebind_candidates("s", &base, &c).unwrap().is_none());
+    let fresh = bind().prepare_candidates("s", &id, &c).unwrap().unwrap();
+    rt.apply(&[save(X, "equal")]).unwrap();
+    assert!(bind().rebind_candidates("s", &fresh, &c).unwrap().is_none());
+    let reopened = s.replace_clean(bind().revision(), &c).unwrap();
+    let h = reopened.handle_with_files(files);
+    assert!(matches!(
+        h.rebind_candidates("s", &fresh, &c),
+        Err(Error::Denied)
+    ));
+    rt.revoke();
+    assert!(h.rebind_candidates("s", &fresh, &c).is_err());
 }

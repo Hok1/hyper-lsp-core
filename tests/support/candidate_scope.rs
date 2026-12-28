@@ -20,21 +20,6 @@ impl WorkspaceFiles for Inventory {
         Err(Error::Denied)
     }
 }
-// Red control: legacy callers can only enumerate every file.
-trait BeforeScope {
-    fn prepare_candidates(
-        &self,
-        session: &str,
-        id: &Analysis,
-        c: &Cancellation,
-    ) -> Result<Option<bool>>;
-}
-impl BeforeScope for Handle {
-    fn prepare_candidates(&self, _: &str, _: &Analysis, _: &Cancellation) -> Result<Option<bool>> {
-        Ok(None)
-    }
-}
-
 #[test]
 fn ready_candidates_keep_drafts_and_require_language_proof() {
     let dir = CacheDir::new();
@@ -74,5 +59,273 @@ fn ready_candidates_keep_drafts_and_require_language_proof() {
         .prepare_candidates("b", &id, &c)
         .unwrap()
         .expect("ready scope");
-    assert!(sa && sb);
+    let relevant = ["R/m".to_owned()];
+    let plan = |session, revision| CandidateQuery {
+        session,
+        revision,
+        analysis: &id,
+        proven_keys: Some(&relevant),
+    };
+    let collect = |h: &Handle, scope: &CandidateScope, q: CandidateQuery<'_>| {
+        let mut hits = vec![];
+        let filtered = h.visit_candidates(scope, q, &c, &mut |u| {
+            hits.push(u.to_owned());
+            Ok(())
+        })?;
+        hits.sort();
+        Ok::<_, Error>((filtered, hits))
+    };
+    let qa = plan("a", ha.revision());
+    let qb = plan("b", hb.revision());
+    assert_eq!(
+        collect(&ha, &sa, qa).unwrap(),
+        (true, vec![X.into(), Y.into()])
+    );
+    assert_eq!(collect(&hb, &sb, qb).unwrap(), (true, vec![Y.into()]));
+    assert_eq!(collect(&hb, &sa, qb), Err(Error::Stale));
+    let reopened = b.handle_with_files(files.clone());
+    assert_eq!(collect(&reopened, &sb, qb), Err(Error::Stale));
+    assert_eq!(
+        collect(
+            &hb,
+            &sb,
+            CandidateQuery {
+                revision: qb.revision + 1,
+                ..qb
+            }
+        ),
+        Err(Error::Stale)
+    );
+    let mut wrong = id.clone();
+    wrong.config = "other".into();
+    assert_eq!(
+        collect(
+            &hb,
+            &sb,
+            CandidateQuery {
+                analysis: &wrong,
+                ..qb
+            }
+        ),
+        Err(Error::Stale)
+    );
+    // An unsupported language proof cannot turn a wrong key into a negative answer.
+    for keys in [None, Some([].as_slice())] {
+        assert_eq!(
+            collect(
+                &hb,
+                &sb,
+                CandidateQuery {
+                    proven_keys: keys,
+                    ..qb
+                }
+            )
+            .unwrap(),
+            (false, vec![])
+        );
+    }
+    assert_eq!(files.visits.load(Ordering::Relaxed), 2);
+    let stop = Cancellation::default();
+    assert_eq!(
+        hb.visit_candidates(&sb, qb, &stop, &mut |_| {
+            stop.cancel();
+            Ok(())
+        }),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(
+        ha.visit_candidates(&sa, qa, &c, &mut |_| {
+            files.epoch.store(0, Ordering::Release);
+            Ok(())
+        }),
+        Err(Error::Stale)
+    );
+    files.epoch.store(2, Ordering::Release);
+    assert_eq!(collect(&ha, &sa, qa), Err(Error::Stale));
+    assert_eq!(collect(&hb, &sb, qb), Err(Error::Stale));
+    let active = b.handle_with_files(files);
+    let sc = active.prepare_candidates("b", &id, &c).unwrap().unwrap();
+    rt.try_revoke().unwrap();
+    assert!(collect(&active, &sc, qb).is_err());
+}
+#[test]
+fn proven_stream_keeps_all_455_targets_and_unprojected_holes() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(12_000_000));
+    let rt = Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
+    let id = key("refs");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        if text != "legacy" {
+            out.candidate_keys(&[text.into(), "second".into()])?;
+        }
+        out.append(b"row")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let mut names = (0..455)
+        .map(|i| format!("{ROOT}{i:04}"))
+        .collect::<Vec<_>>();
+    names.extend([X.into(), Y.into()]);
+    for part in names.chunks(32) {
+        rt.apply(
+            &part
+                .iter()
+                .map(|u| {
+                    save(
+                        u,
+                        if u == X {
+                            "legacy"
+                        } else if u == Y {
+                            "other"
+                        } else {
+                            "R/m"
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let views = part
+            .iter()
+            .map(|u| s.view(&id, u).unwrap())
+            .collect::<Vec<_>>();
+        s.facts_batch(&views, &c).unwrap();
+    }
+    let files = Arc::new(Inventory {
+        epoch: 1.into(),
+        visits: 0.into(),
+    });
+    let h = s.handle_with_files(files.clone());
+    let before = budget.in_use();
+    let scope = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
+    let keys = ["R/m".into(), "R/m".into()];
+    let query = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&keys),
+    };
+    for _ in 0..2 {
+        let mut seen = vec![];
+        assert!(
+            h.visit_candidates(&scope, query, &c, &mut |u| {
+                seen.push(u.to_owned());
+                Ok(())
+            })
+            .unwrap()
+        );
+        seen.sort();
+        assert_eq!(seen, names[..456]);
+        assert_eq!(
+            seen.chunks(200).map(|p| p.len()).collect::<Vec<_>>(),
+            [200, 200, 56]
+        );
+    }
+    assert_eq!(files.visits.load(Ordering::Acquire), 1);
+    rt.apply(&[save(Y, "R/new")]).unwrap();
+    assert_eq!(
+        h.visit_candidates(&scope, query, &c, &mut |_| panic!("stale")),
+        Err(Error::Stale)
+    );
+    drop(scope);
+    assert!(budget.in_use() <= before);
+}
+
+#[test]
+fn released_scope_rechecks_verified_content_and_never_trusts_legacy_manifest() {
+    struct Saved {
+        epoch: AtomicUsize,
+    }
+    impl WorkspaceFiles for Saved {
+        fn trusted_epoch(&self) -> Option<u64> {
+            Some(self.epoch.load(Ordering::Acquire) as u64)
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f(X)?;
+            f(Y)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            Ok(if uri == Y {
+                "R/m"
+            } else if self.epoch.load(Ordering::Acquire) == 1 {
+                "other"
+            } else {
+                "added"
+            }
+            .into())
+        }
+        fn confirmed_digest(&self, uri: &str) -> Result<Option<[u8; 32]>> {
+            // Known-answer SHA-256 of "other", "added" and "R/m".
+            Ok(Some(match self.read(uri)?.as_ref() {
+                "other" => [
+                    217, 41, 138, 16, 209, 176, 115, 88, 55, 220, 75, 216, 93, 172, 100, 27, 15,
+                    60, 239, 39, 164, 126, 93, 83, 165, 79, 47, 63, 91, 47, 207, 250,
+                ],
+                "added" => [
+                    39, 155, 138, 96, 244, 68, 250, 139, 98, 117, 104, 124, 231, 228, 67, 99, 217,
+                    127, 114, 248, 142, 74, 50, 133, 186, 240, 217, 237, 129, 46, 64, 97,
+                ],
+                _ => [
+                    47, 31, 33, 226, 34, 79, 94, 15, 22, 141, 67, 5, 87, 98, 242, 112, 49, 36, 17,
+                    183, 57, 208, 149, 247, 133, 61, 97, 75, 207, 54, 89, 85,
+                ],
+            }))
+        }
+    }
+    let dir = CacheDir::new();
+    let id = key("rust");
+    let open = || {
+        let rt = dir.open();
+        rt.install_elastic(id.clone(), |_, text, _, out| {
+            out.candidate_keys(&[text.into()])?;
+            out.append(b"q")
+        })
+        .unwrap();
+        rt
+    };
+    let c = Cancellation::default();
+    {
+        let rt = open();
+        rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+        let s = rt.session("a").unwrap();
+        s.facts_batch(&[s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()], &c)
+            .unwrap();
+        rt.release_saved(&s, s.revision(), &[X, Y], &c).unwrap();
+    }
+    let rt = open();
+    let s = rt.session("a").unwrap();
+    assert!(
+        s.handle_with_files(Arc::new(Source("other")))
+            .prepare_candidates("a", &id, &c)
+            .unwrap()
+            .is_none()
+    );
+    let files = Arc::new(Saved { epoch: 1.into() });
+    let keys = ["R/m".into()];
+    let hits = |h: &Handle, scope: &CandidateScope| {
+        let mut out = vec![];
+        let q = CandidateQuery {
+            session: "a",
+            revision: s.revision(),
+            analysis: &id,
+            proven_keys: Some(&keys),
+        };
+        assert!(h.visit_candidates(scope, q, &c, &mut |u| {
+            out.push(u.to_string());
+            Ok(())
+        })?);
+        out.sort();
+        Ok::<_, Error>(out)
+    };
+    let h = s.handle_with_files(files.clone());
+    let scope = h.prepare_candidates("a", &id, &c).unwrap().unwrap();
+    assert_eq!(hits(&h, &scope).unwrap(), [Y]);
+    files.epoch.store(2, Ordering::Release);
+    assert_eq!(hits(&h, &scope), Err(Error::Stale));
+    let h = s.handle_with_files(files);
+    let scope = h.prepare_candidates("a", &id, &c).unwrap().unwrap();
+    assert_eq!(hits(&h, &scope).unwrap(), [X, Y]);
+    rt.invalidate(&id, &[X]).unwrap();
+    assert_eq!(hits(&h, &scope), Err(Error::Stale));
 }

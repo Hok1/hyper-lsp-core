@@ -20,11 +20,16 @@ pub struct Analysis {
     pub version: u32,
     pub config: String,
 }
+#[cfg(all(windows, feature = "sqlite"))]
+#[path = "shared_candidates.rs"]
+mod candidates;
 #[path = "shared_elastic.rs"]
 mod elastic;
 #[cfg(all(windows, feature = "sqlite"))]
 #[path = "shared_parallel.rs"]
 mod parallel;
+#[cfg(all(windows, feature = "sqlite"))]
+pub use candidates::{CandidateQuery, CandidateScope};
 use elastic::Extraction;
 #[cfg(all(windows, feature = "sqlite"))]
 struct Pending {
@@ -954,6 +959,12 @@ impl HostServices for Session {
 /// strict lexical order. Reject unknown paths and changed sources on read.
 /// Invalidate the binding on permission, manifest or source changes.
 pub trait WorkspaceFiles: Send + Sync {
+    /// SHA-256 over exact saved UTF-8 bytes confirmed in this trusted epoch.
+    /// Never infer from metadata. Missing evidence keeps this file in every plan.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn confirmed_digest(&self, _uri: &str) -> Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
     fn visit(&self, cancel: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>)
     -> Result<()>;
     fn read(&self, uri: &str) -> Result<Arc<str>>;
@@ -983,6 +994,8 @@ pub struct CachedSnapshot {
     _source: Lease,
 }
 struct BoundFiles {
+    #[cfg(all(windows, feature = "sqlite"))]
+    binding: Arc<()>,
     session: Arc<Session>,
     revision: u64,
     epoch: Option<u64>,
@@ -1001,6 +1014,8 @@ impl Session {
         crate::Handle {
             workspace: self.rt.scope.clone(),
             host: Arc::new(BoundFiles {
+                #[cfg(all(windows, feature = "sqlite"))]
+                binding: Arc::new(()),
                 session: self.clone(),
                 revision,
                 epoch,
@@ -1243,6 +1258,25 @@ impl BoundFiles {
     }
 }
 impl HostServices for BoundFiles {
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_candidates(
+        &self,
+        session: &str,
+        analysis: &Analysis,
+        c: &Cancellation,
+    ) -> Result<Option<CandidateScope>> {
+        self.calibrate(session, analysis, c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn visit_candidates(
+        &self,
+        scope: &CandidateScope,
+        query: CandidateQuery<'_>,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<bool> {
+        self.select(scope, query, c, visit)
+    }
     #[cfg(all(windows, feature = "sqlite"))]
     fn read_cached_facts(
         &self,

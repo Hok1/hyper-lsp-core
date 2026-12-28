@@ -509,3 +509,56 @@ impl Store {
         Ok(())
     }
 }
+
+// Coverage is valid only while the same durable rows exist. Invalidations
+// advance the session revision; other writers can also replace a projected row.
+impl Store {
+    pub(crate) fn candidate_generation(&self) -> u64 {
+        self.stats.writes
+    }
+    pub(crate) fn projections_available(&self) -> Result<bool> {
+        Ok(self.index.0.query_row("SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('candidate_doc','candidate_lookup')",[],|r|r.get(0))?)
+    }
+    pub(crate) fn projected_document(
+        &self,
+        id: &Analysis,
+        uri: &str,
+        source: &[u8; 32],
+    ) -> Result<Option<u64>> {
+        Ok(self.index.0.prepare_cached("SELECT d.id FROM candidate_doc d JOIN shared_facts_v1 f USING(uri,provider)
+            WHERE d.uri=? AND d.provider=? AND f.version=? AND f.config=? AND f.source=? AND length(f.checksum)=32")?
+            .query_row(params![uri,id.provider,id.version,id.config,source.as_slice()],|r|r.get(0)).optional()?)
+    }
+    pub(crate) fn matching_documents(
+        &self,
+        segment: u64,
+        keys: &[String],
+        cancel: &Cancellation,
+    ) -> Result<u32> {
+        let mut mask = 0;
+        let mut stmt = self
+            .index
+            .0
+            .prepare_cached("SELECT id FROM candidate_lookup WHERE segment=? AND k=?")?;
+        for key in keys {
+            if cancel.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            for row in stmt.query_map(params![segment, key], |r| r.get::<_, u64>(0))? {
+                let id = row?;
+                if id / 32 != segment {
+                    return Err(Error::Invalid);
+                }
+                mask |= 1u32 << (id % 32);
+            }
+        }
+        Ok(mask)
+    }
+    pub(crate) fn candidate_uri(&self, doc: u64, provider: &str) -> Result<String> {
+        Ok(self
+            .index
+            .0
+            .prepare_cached("SELECT uri FROM candidate_doc WHERE id=? AND provider=?")?
+            .query_row(params![doc, provider], |r| r.get(0))?)
+    }
+}

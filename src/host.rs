@@ -168,6 +168,27 @@ impl Drop for Lease {
     }
 }
 pub trait HostServices: Send + Sync {
+    /// Calibrate a provider once at readiness. None means full traversal required.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_candidates(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _c: &Cancellation,
+    ) -> Result<Option<crate::shared::CandidateScope>> {
+        Ok(None)
+    }
+    /// False means use full traversal. Discard all output on any error.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn visit_candidates(
+        &self,
+        _scope: &crate::shared::CandidateScope,
+        _query: crate::shared::CandidateQuery<'_>,
+        _c: &Cancellation,
+        _visit: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn reserve(&self, bytes: usize) -> Result<Lease>;
     fn read_dependency(&self, _uri: &str) -> Result<Arc<str>> {
         Err(Error::Denied)

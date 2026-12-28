@@ -430,12 +430,24 @@ impl Store {
             ));
         }
         let count = checked.len();
+        let projected = checked.iter().any(|r| r.4.is_some());
+        let page: u64 = if projected {
+            self.index
+                .0
+                .query_row("PRAGMA page_size", [], |r| r.get(0))?
+        } else {
+            0
+        };
         let growth = checked
             .iter()
             .fold(0u64, |sum, (id, uri, _, data, keys, _)| {
                 let sum = keys.unwrap_or_default().iter().fold(sum, |n, k| {
-                    n.saturating_add((k.len() as u64).saturating_mul(2))
-                        .saturating_add(128)
+                    // Both WITHOUT ROWID trees contain the key. A long
+                    // entry can consume a separate overflow page in each.
+                    let entry = (k.len() as u64).saturating_add(64);
+                    let local = (page - 12) * 64 / 255 - 23;
+                    let spill = if entry > local { page } else { 0 };
+                    n.saturating_add(entry.saturating_add(spill).saturating_mul(4))
                 });
                 // Include overflow pages, key bytes and b-tree splits per insert.
                 let bytes = data.len() + uri.len() + id.provider.len() + id.config.len();
@@ -445,7 +457,6 @@ impl Store {
         let _claim = self.admit(growth)?;
         let tx = self.index.0.transaction()?;
         {
-            let projected = checked.iter().any(|r| r.4.is_some());
             if projected {
                 tx.execute_batch("CREATE TABLE IF NOT EXISTS candidate_doc(
                     id INTEGER PRIMARY KEY, uri TEXT NOT NULL,provider TEXT NOT NULL, UNIQUE(uri,provider));

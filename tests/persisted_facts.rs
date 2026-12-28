@@ -2357,6 +2357,7 @@ fn cold_projection_and_payload_publish_together_without_second_extraction() {
     let count = calls.clone();
     rt.install_elastic(id.clone(), move |_, text, _, out| {
         count.fetch_add(1, Ordering::Relaxed);
+        assert!(out.wants_candidate_keys());
         out.candidate_keys(&[text.to_owned()])?;
         out.append(text.as_bytes())
     })
@@ -2439,4 +2440,45 @@ fn managed_projection_admits_overflow_pages_and_expires_on_legacy_replace() {
     }
     assert_eq!(count(), 0);
     assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn incomplete_projection_never_publishes_and_no_keys_differs_from_empty() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("p");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        match text {
+            "empty" => out.candidate_keys(&[])?,
+            "twice" => {
+                out.candidate_keys(&[])?;
+                let _ = out.candidate_keys(&[]);
+            }
+            "big" => {
+                let _ = out.candidate_keys(&["x".repeat(2_000_001)]);
+            }
+            _ => {}
+        }
+        out.append(b"unit")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let write = |y: &str| {
+        rt.apply(&[save(X, "empty"), save(Y, y)])?;
+        s.facts_batch_parallel(&[s.view(&id, X)?, s.view(&id, Y)?], &c, 2)
+    };
+    assert!(matches!(write("twice"), Err(Error::Invalid)));
+    assert!(matches!(write("big"), Err(Error::BudgetExceeded)));
+    assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    write("missing").unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT group_concat(uri) FROM candidate_doc", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        X
+    );
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
 }

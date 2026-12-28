@@ -46,5 +46,45 @@
     "basis": "bounded atomic SQLite publication",
     "effect": "invalid batch rejected; continue in more batches, never truncate inventory",
     "boundary": "q106_saved_batch_boundaries_including_hot_duplicates"
+  },
+  {
+    "rule": "parallel-stack",
+    "scope": "Session::facts_batch_parallel",
+    "unit": "lanes and reserved bytes",
+    "basis": "Bounded parallel preparation with Rust default-sized helper stacks",
+    "effect": "Reserve 2 MiB before spawning each helper; otherwise use fewer lanes",
+    "boundary": "saved_rows_overlap_and_publish_in_input_order",
+    "path": "src/shared_parallel.rs",
+    "statement": "const STACK: usize = 2 << 20;"
+  },
+  {
+    "rule": "parallel-serial",
+    "scope": "Session::facts_batch_parallel",
+    "unit": "lanes and reserved bytes",
+    "basis": "Bounded parallel preparation with Rust default-sized helper stacks",
+    "effect": "Preserve serial preparation for the existing API and single input",
+    "boundary": "saved_rows_overlap_and_publish_in_input_order",
+    "path": "src/shared_parallel.rs",
+    "statement": "if lanes == 1 {"
+  },
+  {
+    "rule": "parallel-budget",
+    "scope": "Session::facts_batch_parallel",
+    "unit": "lanes and reserved bytes",
+    "basis": "Bounded parallel preparation with Rust default-sized helper stacks",
+    "effect": "Use shared spare capacity without evicting active input for stacks",
+    "boundary": "saved_rows_overlap_and_publish_in_input_order",
+    "path": "src/shared_parallel.rs",
+    "statement": "let budget = &self.rt.budget;"
+  },
+  {
+    "rule": "parallel-pressure",
+    "scope": "Session::facts_batch_parallel",
+    "unit": "lanes and reserved bytes",
+    "basis": "Bounded parallel preparation with Rust default-sized helper stacks",
+    "effect": "Only retry pressure failures serially once stacks have returned",
+    "boundary": "saved_rows_overlap_and_publish_in_input_order",
+    "path": "src/shared_parallel.rs",
+    "statement": ".all(|s| !matches!(s.get(), Some(Err(e)) if *e != Error::BudgetExceeded));"
   }
 ]

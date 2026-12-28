@@ -22,6 +22,9 @@ pub struct Analysis {
 }
 #[path = "shared_elastic.rs"]
 mod elastic;
+#[cfg(all(windows, feature = "sqlite"))]
+#[path = "shared_parallel.rs"]
+mod parallel;
 use elastic::Extraction;
 pub use elastic::FactWriter;
 type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;
@@ -604,6 +607,23 @@ impl Session {
     /// or invalidate before retrying. Never count a rejected group as indexed.
     #[cfg(all(windows, feature = "sqlite"))]
     pub fn facts_batch(&self, views: &[View], cancel: &Cancellation) -> Result<Vec<Arc<Facts>>> {
+        self.facts_batch_parallel(views, cancel, 1)
+    }
+
+    /// Prepare saved views with at most workers lanes including the calling thread.
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn facts_batch_parallel(
+        &self,
+        views: &[View],
+        cancel: &Cancellation,
+        workers: usize,
+    ) -> Result<Vec<Arc<Facts>>> {
+        if parallel::active() {
+            return Err(Error::Conflict);
+        }
+        if workers == 0 {
+            return Err(Error::Invalid);
+        }
         if views.is_empty() || views.len() > 32 {
             return Err(Error::Invalid);
         }
@@ -627,14 +647,7 @@ impl Session {
         }
         let mut results = Vec::with_capacity(views.len());
         let mut staged = Vec::with_capacity(views.len());
-        let prepared: Result<()> = views.iter().enumerate().try_for_each(|(i, view)| {
-            let mut source = None;
-            results.push(self.resolve(view, cancel, Some(&mut source))?);
-            if let Some(hash) = source {
-                staged.push((i, hash));
-            }
-            Ok(())
-        });
+        let prepared = self.prepare_batch(views, cancel, workers, &mut results, &mut staged);
         let mut state = self.rt.state.lock().unwrap();
         // Clear only our own claims, still under the publication lock. Even
         // failed preparation must wake waiters without touching newer slots.
@@ -716,6 +729,8 @@ impl Session {
             match slot.owner {
                 None => break,
                 Some(thread) if stage.is_some() || thread == owner => return Err(Error::Conflict),
+                #[cfg(all(windows, feature = "sqlite"))]
+                Some(_) if parallel::active() => return Err(Error::Conflict),
                 _ => {
                     // Cancellation tokens do not signal the condition variable.
                     state = self

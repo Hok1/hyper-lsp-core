@@ -10,12 +10,16 @@ use std::{
 };
 #[cfg(test)]
 mod interruption;
+#[cfg(test)]
+mod read_cost;
 
 const PAGE_CACHE_KIB: usize = 256;
 const CONNECTION_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
+    #[cfg(test)]
+    pub(crate) read_cost: (i32, i32),
     pub hits: u64,
     pub misses: u64,
     pub writes: u64,
@@ -176,6 +180,8 @@ impl Store {
         let pages: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         let limit: u64 = db.query_row("PRAGMA max_page_count", [], |r| r.get(0))?;
         Ok(CacheStats {
+            #[cfg(test)]
+            read_cost: read_cost::counters(db),
             database_bytes: size * pages,
             database_limit: size * limit,
             page_cache_bytes: bytes.max(0) as usize,

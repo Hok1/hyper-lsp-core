@@ -22,6 +22,9 @@ jobs:
       - run: rustup component add rustfmt clippy
       - run: cargo fetch --locked
       - run: cargo fmt --all -- --check
+      - if: matrix.flags == '--all-features'
+        run: |
+          if ((Get-Item $env:TEMP).PSDrive.Free -lt 8GB) { throw 'insufficient free space for disposable stress fixture' }
       - run: cargo clippy --offline --locked --workspace --all-targets ${{ matrix.flags }} -- -D warnings
       - run: cargo test --offline --locked --workspace ${{ matrix.flags }} -- --show-output
       - if: matrix.flags == '--no-default-features'

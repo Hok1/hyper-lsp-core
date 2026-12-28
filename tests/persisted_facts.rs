@@ -654,7 +654,10 @@ fn soft_target_never_rejects_live_worktrees_or_removes_user_files() {
 
 #[test]
 fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
+    use hyper_lsp_core::index::{GLOBAL_BYTES, trim_idle_caches};
     let dir = CacheDir::new();
+    let peer = CacheDir::new();
+    let dirs = [dir.0.clone(), peer.0.clone()];
     let budget = Arc::new(Budget::new(8_000_000));
     let calls = Arc::new(AtomicUsize::new(0));
     let p = key("java");
@@ -667,6 +670,8 @@ fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
             ));
         }
         let rt = Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
+        let other =
+            Runtime::open_managed("W/tree/grant2", ROOT, budget.clone(), &peer.0, 3 << 30).unwrap();
         let n = calls.clone();
         rt.install(p.clone(), 550_000, move |_, _, _| {
             n.fetch_add(1, Ordering::SeqCst);
@@ -674,7 +679,7 @@ fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
         })
         .unwrap();
         let s = rt.session("build").unwrap();
-        for batch in 0..25 {
+        for batch in 0..242 {
             let names: Vec<_> = (0..8).map(|i| format!("{ROOT}{batch}-{i}")).collect();
             let uris: Vec<_> = names.iter().map(String::as_str).collect();
             rt.apply(&uris.iter().map(|u| save(u, "a")).collect::<Vec<_>>())
@@ -686,12 +691,27 @@ fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
             assert!(results.iter().all(|f| f.as_slice().len() == 524_288));
             drop((results, views));
             rt.release_saved(&s, revision, &uris, &c).unwrap();
+            if batch == 240 {
+                let total = trim_idle_caches(&dirs, GLOBAL_BYTES).unwrap();
+                assert!(total > GLOBAL_BYTES);
+                println!("both-active pass={pass} before-last-batch total={total}");
+            }
         }
         let stats = rt.cache_stats().unwrap();
         println!("managed pass={pass} stats={stats:?} peak={}", budget.peak());
-        assert!(stats.database_bytes > 100_000_000);
-        assert_eq!(stats.hits, pass * 200);
-        assert_eq!(calls.load(Ordering::SeqCst), 200);
+        assert!(stats.database_bytes > GLOBAL_BYTES);
+        assert_eq!(stats.hits, pass * 1936);
+        assert_eq!(calls.load(Ordering::SeqCst), 1936);
+        assert!(other.cache_stats().unwrap().database_bytes > 0);
+        if pass == 1 {
+            drop(s);
+            drop(rt);
+            assert_eq!(
+                trim_idle_caches(&dirs, GLOBAL_BYTES).unwrap(),
+                other.cache_stats().unwrap().database_bytes
+            );
+            assert!(!dir.0.join("index-v1.sqlite").exists());
+        }
     }
     assert_eq!(budget.in_use(), 0);
 }

@@ -15,12 +15,22 @@ pub struct CandidateScope {
     analysis: Analysis,
     generation: u64,
     data_version: i64,
+    revision: u64,
+    drafts: Vec<(String, Lease)>,
+    saved: Arc<SavedCoverage>,
+    _lease: Lease,
+}
+struct SavedCoverage {
+    owner: Weak<()>,
+    files: Weak<dyn WorkspaceFiles>,
+    epoch: Option<u64>,
+    base_revision: u64,
+    clean: bool,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
     segments: BTreeMap<u64, (u32, Lease)>,
     unconditional: Vec<(String, Lease)>,
     max_uri: usize,
-    _lease: Lease,
 }
 /// The provider proves that the UNION of these keys is a superset for the
 /// operation, including dependencies and configuration. None = no proof.
@@ -64,7 +74,7 @@ impl BoundFiles {
         if self.epoch.is_none() {
             return Ok(None);
         }
-        let (generation, data_version) = {
+        let (generation, data_version, base_revision) = {
             let state = self.session.rt.state.lock().unwrap();
             self.validate(&state, c)?;
             if !state
@@ -83,25 +93,35 @@ impl BoundFiles {
             (
                 state.analyzers[&id.provider].writes.load(Ordering::Relaxed),
                 store.data_version()?,
+                state.base_revision,
             )
         };
         let budget = &self.session.rt.budget;
-        let header = budget.reserve_spare(
-            std::mem::size_of::<CandidateScope>() + id.provider.len() + id.config.len(),
-        )?;
+        let header = budget.reserve_spare(scope_bytes(id))?;
         let mut scope = CandidateScope {
             binding: Arc::downgrade(&self.binding),
             analysis: id.clone(),
             generation,
             data_version,
-            segments: BTreeMap::new(),
-            unconditional: Vec::new(),
-            max_uri: 0,
+            revision: self.revision,
+            drafts: Vec::new(),
+            saved: Arc::new(SavedCoverage {
+                owner: Arc::downgrade(&self.session.token),
+                files: Arc::downgrade(&self.files),
+                epoch: self.epoch,
+                base_revision,
+                clean: true,
+                segments: BTreeMap::new(),
+                unconditional: Vec::new(),
+                max_uri: 0,
+            }),
             _lease: header,
         };
         self.visit_files(session, self.revision, c, &mut |uri| {
-            scope.max_uri = scope.max_uri.max(uri.len());
+            let saved = Arc::get_mut(&mut scope.saved).unwrap();
+            saved.max_uri = saved.max_uri.max(uri.len());
             let source = if self.session.rt.host.has_overlay(session, uri) {
+                saved.clean = false;
                 None
             } else {
                 let stamp = self.observe(self.files.confirmed_digest(uri))?;
@@ -122,9 +142,10 @@ impl BoundFiles {
                 })?,
                 None => None,
             };
+            let saved = Arc::get_mut(&mut scope.saved).unwrap();
             if let Some(doc) = doc {
                 use std::collections::btree_map::Entry;
-                let slot = match scope.segments.entry(doc / 32) {
+                let slot = match saved.segments.entry(doc / 32) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => entry.insert((0, budget.reserve_spare(256)?)),
                 };
@@ -132,15 +153,60 @@ impl BoundFiles {
             } else {
                 let charge =
                     budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;
-                scope.unconditional.push((uri.to_owned(), charge));
+                saved.unconditional.push((uri.to_owned(), charge));
             }
             Ok(())
         })?;
         self.current_store(&scope, c, |store| scope.verify(store))?;
-        if scope.segments.is_empty() {
+        if scope.saved.segments.is_empty() {
             return Ok(None);
         }
         Ok(Some(scope))
+    }
+    pub(super) fn rebind(
+        &self,
+        session: &str,
+        previous: &CandidateScope,
+        c: &Cancellation,
+    ) -> Result<Option<CandidateScope>> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.check(session)?;
+        let saved = &previous.saved;
+        if !saved.owner.ptr_eq(&Arc::downgrade(&self.session.token)) {
+            return Err(Error::Denied);
+        }
+        if !saved.clean
+            || self.revision <= previous.revision
+            || self.epoch.is_none()
+            || self.epoch != saved.epoch
+            || !saved.files.ptr_eq(&Arc::downgrade(&self.files))
+        {
+            return Ok(None);
+        }
+        let state = self.session.rt.state.lock().unwrap();
+        self.validate(&state, c)?;
+        if state.base_revision != saved.base_revision {
+            return Ok(None);
+        }
+        drop(state);
+        self.current_store(previous, c, |store| previous.verify(store))?;
+        let pool = &self.session.rt.budget;
+        let lease = pool.reserve_spare(scope_bytes(&previous.analysis))?;
+        let drafts = self.session.rt.host.draft_paths(session, pool, c)?;
+        self.check(session)?;
+        self.current_store(previous, c, |store| previous.verify(store))?;
+        Ok(Some(CandidateScope {
+            binding: Arc::downgrade(&self.binding),
+            analysis: previous.analysis.clone(),
+            generation: previous.generation,
+            data_version: previous.data_version,
+            revision: self.revision,
+            drafts,
+            saved: saved.clone(),
+            _lease: lease,
+        }))
     }
     pub(super) fn select(
         &self,
@@ -175,11 +241,24 @@ impl BoundFiles {
             check()?;
             result
         };
-        for (uri, _) in &scope.unconditional {
+        for (uri, _) in &scope.drafts {
             emit(uri)?;
         }
-        let _scratch = self.session.rt.budget.reserve_spare(scope.max_uri)?;
-        for (&segment, (allowed, _)) in &scope.segments {
+        let mut saved = |uri: &str| {
+            if scope
+                .drafts
+                .binary_search_by(|(path, _)| path.as_str().cmp(uri))
+                .is_err()
+            {
+                emit(uri)?;
+            }
+            Ok::<_, Error>(())
+        };
+        for (uri, _) in &scope.saved.unconditional {
+            saved(uri)?;
+        }
+        let _scratch = self.session.rt.budget.reserve_spare(scope.saved.max_uri)?;
+        for (&segment, (allowed, _)) in &scope.saved.segments {
             let mut matches = 0;
             for group in keys.chunks(u32::BITS as usize) {
                 if c.cancelled() {
@@ -195,7 +274,7 @@ impl BoundFiles {
                 let uri = self.current_store(scope, c, |store| {
                     store.candidate_uri(doc, &q.analysis.provider)
                 })?;
-                emit(&uri)?;
+                saved(&uri)?;
             }
         }
         check()?;
@@ -210,4 +289,11 @@ impl CandidateScope {
         }
         Ok(())
     }
+}
+
+fn scope_bytes(id: &Analysis) -> usize {
+    std::mem::size_of::<CandidateScope>()
+        + std::mem::size_of::<SavedCoverage>()
+        + id.provider.len()
+        + id.config.len()
 }

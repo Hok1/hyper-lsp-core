@@ -155,7 +155,7 @@
     "effect": "No result cap; search all covered segments",
     "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
     "path": "src/shared_candidates.rs",
-    "statement": "let slot = match scope.segments.entry(doc / 32) {"
+    "statement": "let slot = match saved.segments.entry(doc / 32) {"
   },
   {
     "rule": "atomic-projection-insert",
@@ -166,5 +166,15 @@
     "boundary": "suppressed_key_insert_cannot_seal_an_incomplete_projection",
     "path": "src/index/store.rs",
     "statement": "if changes != 1 {"
+  },
+  {
+    "rule": "rebound-draft-uri",
+    "scope": "current session overlay metadata",
+    "unit": "tuple capacity per URI",
+    "basis": "Conservatively reserve Vec growth including the initial allocation",
+    "effect": "Budget pressure rejects proof reuse without dropping any URI",
+    "boundary": "rebind_fences_attachment_inventory_cancellation_and_saved_mutation",
+    "path": "src/host.rs",
+    "statement": "budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;"
   }
 ]

@@ -787,3 +787,218 @@ fn early_projection_rejects_drafts_and_interrupted_publication() {
         }
     }
 }
+
+#[test]
+fn edit_rebind_keeps_only_saved_proof_and_includes_every_current_overlay() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("rust");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let b = rt.session("b").unwrap();
+    let c = Cancellation::default();
+    let views = [X, Y].map(|u| s.view(&id, u).unwrap());
+    s.facts_batch(&views, &c).unwrap();
+    let files = Arc::new(Inventory {
+        tail: false,
+        epoch: 1.into(),
+        visits: 0.into(),
+    });
+    let bind = || s.handle_with_files(files.clone());
+    let old = bind();
+    let base = old.prepare_candidates("s", &id, &c).unwrap().unwrap();
+    let keys = ["R/m".to_string()];
+    let run = |h: &Handle, p: &CandidateScope| {
+        let q = CandidateQuery {
+            session: "s",
+            revision: h.revision(),
+            analysis: &id,
+            proven_keys: Some(&keys),
+        };
+        let mut hits = vec![];
+        assert!(h.visit_candidates(p, q, &c, &mut |u| {
+            hits.push(u.to_owned());
+            Ok(())
+        })?);
+        hits.sort();
+        Ok::<_, Error>(hits)
+    };
+    assert_eq!(run(&old, &base).unwrap(), [Y]);
+    const Z: &str = "file:///fixture/z";
+    let edit = |uri: &str, version| Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: uri.into(),
+            version,
+        },
+        text: "new module".into(),
+    };
+    rt.apply(&[edit(X, 2), edit(Y, 2), edit(Z, 1)]).unwrap();
+    let h = bind();
+    assert_eq!(run(&old, &base), Err(Error::Stale));
+    assert_eq!(run(&h, &base), Err(Error::Stale));
+    let next = h
+        .rebind_candidates("s", &base, &c)
+        .unwrap()
+        .expect("reuse saved proof across edit");
+    assert_eq!(run(&h, &next).unwrap(), [X, Y, Z]);
+    assert_eq!(&*h.read("s", Z).unwrap().text, "new module");
+    assert!(b.read("b", Z).is_err());
+    assert!(matches!(s.facts(&views[0], &c), Err(Error::Stale)));
+    rt.apply(&[X, Y, Z].map(|u| Change::Close {
+        session: "s".into(),
+        uri: u.into(),
+    }))
+    .unwrap();
+    let clean = bind();
+    let restored = clean.rebind_candidates("s", &next, &c).unwrap().unwrap();
+    assert_eq!(run(&clean, &restored).unwrap(), [Y]);
+    assert_eq!(files.visits.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+}
+
+#[test]
+fn rebind_fences_attachment_inventory_cancellation_and_saved_mutation() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("rust");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let b = rt.session("b").unwrap();
+    let c = Cancellation::default();
+    s.facts_batch(&[s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()], &c)
+        .unwrap();
+    let inventory = || {
+        Arc::new(Inventory {
+            tail: false,
+            epoch: 1.into(),
+            visits: 0.into(),
+        })
+    };
+    let files = inventory();
+    let bind = || s.handle_with_files(files.clone());
+    let base = bind().prepare_candidates("s", &id, &c).unwrap().unwrap();
+    assert!(bind().rebind_candidates("s", &base, &c).unwrap().is_none());
+    assert!(matches!(
+        b.handle_with_files(files.clone())
+            .rebind_candidates("b", &base, &c),
+        Err(Error::Denied)
+    ));
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    for version in 2..66 {
+        rt.apply(&[Change::Edit {
+            session: "s".into(),
+            document: Document {
+                uri: X.into(),
+                version,
+            },
+            text: format!("module{version}").into(),
+        }])
+        .unwrap();
+        let h = bind();
+        assert!(matches!(
+            h.rebind_candidates("s", &base, &cancelled),
+            Err(Error::Cancelled)
+        ));
+        assert!(h.rebind_candidates("s", &base, &c).unwrap().is_some());
+    }
+    assert_eq!(files.visits.load(Ordering::Relaxed), 1);
+    assert!(
+        s.handle_with_files(inventory())
+            .rebind_candidates("s", &base, &c)
+            .unwrap()
+            .is_none()
+    );
+    let dirty = bind().prepare_candidates("s", &id, &c).unwrap().unwrap();
+    rt.apply(&[Change::Close {
+        session: "s".into(),
+        uri: X.into(),
+    }])
+    .unwrap();
+    assert!(bind().rebind_candidates("s", &dirty, &c).unwrap().is_none());
+    let h = bind();
+    files.epoch.store(0, Ordering::Release);
+    assert!(matches!(
+        h.rebind_candidates("s", &base, &c),
+        Err(Error::Stale)
+    ));
+    assert!(bind().rebind_candidates("s", &base, &c).unwrap().is_none());
+    files.epoch.store(2, Ordering::Release);
+    assert!(bind().rebind_candidates("s", &base, &c).unwrap().is_none());
+    let fresh = bind().prepare_candidates("s", &id, &c).unwrap().unwrap();
+    rt.apply(&[save(X, "equal")]).unwrap();
+    assert!(bind().rebind_candidates("s", &fresh, &c).unwrap().is_none());
+    let reopened = s.replace_clean(bind().revision(), &c).unwrap();
+    let h = reopened.handle_with_files(files);
+    assert!(matches!(
+        h.rebind_candidates("s", &fresh, &c),
+        Err(Error::Denied)
+    ));
+    rt.revoke();
+    assert!(h.rebind_candidates("s", &fresh, &c).is_err());
+}
+
+#[test]
+fn rebind_reclaims_draft_leases_and_rejects_intervening_projection_writes() {
+    let dir = CacheDir::new();
+    let pool = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
+    let id = key("rust");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    s.facts(&s.view(&id, X).unwrap(), &c).unwrap();
+    let files = Arc::new(Inventory {
+        tail: false,
+        epoch: 1.into(),
+        visits: 0.into(),
+    });
+    let base = s
+        .handle_with_files(files.clone())
+        .prepare_candidates("s", &id, &c)
+        .unwrap()
+        .unwrap();
+    rt.apply(&[Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: X.into(),
+            version: 2,
+        },
+        text: "new".into(),
+    }])
+    .unwrap();
+    let h = s.handle_with_files(files);
+    let before = pool.in_use();
+    let pressure = pool.reserve(2_000_000 - before).unwrap();
+    assert!(matches!(
+        h.rebind_candidates("s", &base, &c),
+        Err(Error::BudgetExceeded)
+    ));
+    drop(pressure);
+    let p = h.rebind_candidates("s", &base, &c).unwrap().unwrap();
+    assert!(pool.in_use() > before);
+    drop(p);
+    assert_eq!(pool.in_use(), before);
+    s.facts(&s.view(&id, Y).unwrap(), &c).unwrap();
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+    assert!(matches!(
+        h.rebind_candidates("s", &base, &c),
+        Err(Error::Stale)
+    ));
+}

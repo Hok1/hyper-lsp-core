@@ -82,6 +82,8 @@ type Key = (String, String, Option<String>);
 #[derive(Default)]
 struct State {
     #[cfg(all(windows, feature = "sqlite"))]
+    base_revision: u64,
+    #[cfg(all(windows, feature = "sqlite"))]
     store: Option<Store>,
     #[cfg(all(windows, feature = "sqlite"))]
     disabled: Option<Error>,
@@ -109,6 +111,10 @@ impl State {
 
     fn advance_all(&mut self) {
         self.revision += 1;
+        #[cfg(all(windows, feature = "sqlite"))]
+        {
+            self.base_revision = self.revision;
+        }
         for attachment in self.sessions.values_mut() {
             attachment.revision = self.revision;
         }
@@ -1280,6 +1286,15 @@ impl BoundFiles {
     }
 }
 impl HostServices for BoundFiles {
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn rebind_candidates(
+        &self,
+        session: &str,
+        previous: &CandidateScope,
+        c: &Cancellation,
+    ) -> Result<Option<CandidateScope>> {
+        self.rebind(session, previous, c)
+    }
     #[cfg(all(windows, feature = "sqlite"))]
     fn prepare_candidates(
         &self,

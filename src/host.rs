@@ -178,6 +178,17 @@ pub trait HostServices: Send + Sync {
     ) -> Result<Option<crate::shared::CandidateScope>> {
         Ok(None)
     }
+    /// Reuse a clean saved proof after session-only edits. None requires
+    /// full resolution. Always recompute language dependencies and pending state.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn rebind_candidates(
+        &self,
+        _session: &str,
+        _previous: &crate::shared::CandidateScope,
+        _cancel: &Cancellation,
+    ) -> Result<Option<crate::shared::CandidateScope>> {
+        Ok(None)
+    }
     /// False means use full traversal. Discard all output on any error.
     #[cfg(all(windows, feature = "sqlite"))]
     fn visit_candidates(
@@ -317,6 +328,29 @@ impl MemoryHost {
         grants.retain(|key, _| !key.starts_with(&self.root));
         self.dependencies = grants;
         self
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub(crate) fn draft_paths(
+        &self,
+        session: &str,
+        budget: &Budget,
+        c: &Cancellation,
+    ) -> Result<Vec<(String, Lease)>> {
+        let state = self.state.read().unwrap();
+        let mut out = Vec::new();
+        for ((owner, uri), _) in state.overlays.range((session.to_owned(), String::new())..) {
+            if owner != session {
+                break;
+            }
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.check(uri)?;
+            let lease =
+                budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;
+            out.push((uri.clone(), lease));
+        }
+        Ok(out)
     }
     /// Shared sessions also see their own unsaved files. Keep the legacy
     /// HostServices inventory base-only and take one snapshot of both maps.

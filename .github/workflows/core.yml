@@ -37,6 +37,8 @@ jobs:
       - run: cargo test --offline --locked --workspace ${{ matrix.flags }} -- --show-output
       - if: matrix.flags == '--no-default-features'
         run: cargo test --offline --locked --workspace
+      - if: matrix.flags == '--all-features'
+        run: python -B tools/architecture/check_runtime.py
       - run: cargo build --offline --locked --release ${{ matrix.flags }}
       - if: matrix.flags == '--all-features'
         run: python .github/release.py bundle

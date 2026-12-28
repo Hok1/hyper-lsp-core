@@ -22,7 +22,7 @@ class Architecture(unittest.TestCase):
                         verify(dict(row,**{key:row[key]+["unrelated"]}),["tail#1"])
                 for fault in [dict(enumerations=1),dict(parsed=["tail"]),dict(rows=[]),
                         dict(complete=False),dict(cursor="more"),dict(trusted=False),
-                        dict(delivered_revision=2),dict(source_bytes=-1),dict(hits=0)]:
+                        dict(delivered_revision=2),dict(source_bytes=-1),dict(hits=0),dict(hits=11992),dict(source_bytes=0),dict(private_ws_bytes=0)]:
                     with self.assertRaises(ValueError):
                         verify(dict(row,**fault),["tail#1"])
     def test_warm_full_walk_is_not_ready(self):
@@ -37,6 +37,10 @@ class Architecture(unittest.TestCase):
             row=dict(control(),stage="rejected",status=status,complete=False,rows=[],
                 reads=[],source_bytes=0,hashed=[],loaded=[],hits=0,candidates=[])
             verify(row,[])
+            if status=="Denied":
+                for bad in [dict(reads=["private"]),dict(visited=["x"]),dict(enumerations=1)]:
+                    with self.assertRaises(ValueError):
+                        verify(dict(row,**bad),[])
             for fault in [dict(rows=["tail#1"]),dict(cursor="old"),dict(complete=True)]:
                 with self.assertRaises(ValueError):
                     verify(dict(row,**fault),[])
@@ -60,9 +64,20 @@ class Architecture(unittest.TestCase):
             with self.assertRaises((ValueError,KeyError)):
                 run({"tail":control()},bad)
 
+    def test_paired_scale_and_zero_read_lost_notification(self):
+        small=dict(control(),inventory=102,case="small",pair="same")
+        big=dict(small,inventory=10002,case="big")
+        truth={"small":small,"big":big}
+        run(truth,[small,big])
+        with self.assertRaises(ValueError):
+            run(truth,[small,dict(big,reads=["origin"]*10002)])
+        with self.assertRaises(ValueError):
+            verify(dict(big,reads=[],source_bytes=0,stage="uncertain",reason="overflow",
+                        trusted=False,hashed=[],loaded=[],hits=0),["tail#1"])
+
     def test_injected_spec_and_typed_lint(self):
         from check_rules import risky
-        for line in ["const MAX_ROWS: usize = 3200;", "if rows.len()>3200 {", "q.take(16)",
+        for line in ["for i in 0..16 {","if rows.len()>200usize {","const MAX_ROWS: usize = 3200;", "if rows.len()>3200 {", "q.take(16)",
                      "rx.recv_timeout(wait)", "name.ends_with(ext)", "Status::Partial", "std::env::var(key)"]:
             self.assertTrue(risky([line]), line)
         with self.assertRaises(ValueError):

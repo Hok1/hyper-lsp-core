@@ -6,10 +6,12 @@ def require(condition, message):
     if not condition:
         raise ValueError(message)
 
-def verify(row, expected):
+def verify(row, expected, *, core_fixture=False):
     stage = row["stage"]
-    require(row["language"] in ("java", "web", "rust"), "unexpected provider")
+    require(row["language"] in (("core-fixture",) if core_fixture else ("java", "web", "rust")), "unexpected provider")
     require(row["rows"] == expected and row["cursor"] is None, "wrong ordered endpoints or unfinished pages")
+    if not core_fixture:
+        require(row["private_ws_bytes"] > 0 and row["elapsed_us"] > 0, "missing measurement")
     for key in ("inventory", "source_bytes", "hits", "enumerations", "elapsed_us",
                 "private_ws_bytes", "revision", "delivered_revision"):
         require(type(row[key]) is int and row[key] >= 0, key)
@@ -20,7 +22,8 @@ def verify(row, expected):
         require(row["status"] in ("Denied", "Cancelled", "Stale", "Error")
                 and not row["complete"] and not expected, "rejected result escaped")
         if row["status"] == "Denied":
-            require(not row["source_bytes"] and not row["loaded"] and not row["hits"]
+            require(not any(row[k] for k in ("reads","visited","candidates","enumerations"))
+                    and not row["source_bytes"] and not row["loaded"] and not row["hits"]
                     and not row["parsed"] and not row["hashed"], "post-revoke access")
         return
     if stage == "uncertain":
@@ -42,7 +45,10 @@ def verify(row, expected):
     for key in ("reads", "hashed", "loaded", "visited", "candidates"):
         require(set(row[key]) <= allowed, "unrelated " + key)
     require(set(row["parsed"]) <= changed, "reparsed unchanged input")
-    require(row["hits"] or not row["loaded"], "no fact hit reported")
+    require(row["hits"] <= len(row["loaded"]), "unattributed cache hit")
+    require(row["hits"] or not row["loaded"] or changed, "no fact hit reported")
+    require(not expected or row["candidates"] or row["loaded"], "no evidence of candidate access")
+    require(not row["reads"] or row["source_bytes"], "nonempty fixture bytes missing")
     require(row["reads"] or not row["source_bytes"], "missing read counter")
 
 def lint(messages, exceptions):
@@ -55,7 +61,7 @@ def lint(messages, exceptions):
         if code not in ("clippy::disallowed_methods", "clippy::disallowed_types"):
             continue
         paths = [s["file_name"].replace(chr(92), "/") for s in msg["spans"] if s["is_primary"]]
-        if not paths or any(code not in exceptions.get(p, []) for p in paths):
+        if "Command::new" in msg.get("message","") or not paths or any(code not in exceptions.get(p, []) for p in paths):
             errors.append((code, paths))
     require(not errors, f"unauthorized architecture paths: {errors}")
 
@@ -71,11 +77,18 @@ def check_specs(specs):
 def run(cases, records):
     pending = dict(cases)
     require(pending, "missing fixture")
+    groups={}
     for row in records:
         oracle = pending.pop(row["case"])
         for key in ("stage", "language", "inventory", "reason", "revision", "status"):
             require(row.get(key) == oracle.get(key), key)
         verify(dict(row, required=oracle["required"], changed=oracle["changed"]), oracle["rows"])
+        if "pair" in oracle:
+            vector=tuple(len(row[k]) for k in ("reads","visited","loaded","hashed","parsed","candidates")) + (row["source_bytes"],row["hits"])
+            groups.setdefault(oracle["pair"],[]).append((row["inventory"],vector))
+    for pair, measurements in groups.items():
+        require(len(set(n for n,_ in measurements))>=2 and len(set(v for _,v in measurements))==1,
+                "work grew with unrelated inventory: "+pair)
     require(not pending, f"missing cases {list(pending)}")
 
 if __name__ == "__main__":

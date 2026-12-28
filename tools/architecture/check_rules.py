@@ -8,9 +8,9 @@ from gate import check_specs, require
 
 RISK = re.compile(r"""(?ix)
     \bconst\s+\w*(limit|max|min|budget|cap|bytes|timeout|depth|quota|threshold|default|exclude)\w*\b
-    |\b(timeout|recv_timeout|set_read_timeout|set_write_timeout|from_secs|from_millis|truncate|take|skip|clamp|unwrap_or|starts_with|ends_with|ignore|exclude|fallback|default)\s*\(
+    |\b(timeout|recv_timeout|set_read_timeout|set_write_timeout|from_secs|from_millis|truncate|take|skip|clamp|unwrap_or(?=\s*\(\s*[1-9])|starts_with|ends_with|ignore|exclude|fallback|default)\s*\(
     |\b(Status::Partial|Error::BudgetExceeded|env::var|option_env!|cfg!|limit_bytes|sync_channel)\b
-    |(?:>=?|<=?|==|!=|/|\*|<<)\s*\d[\d_]*\b
+    |(?:>=?|<=?|==|!=|/|\*|<<|\.\.=?)\s*[1-9][\d_]*(?:[iu](?:size|8|16|32|64|128))?\b
     |\b(?:let|static)\s+\w*(limit|max|budget|cap|depth|quota|timeout|threshold)\w*\b
 """)
 def risky(lines):

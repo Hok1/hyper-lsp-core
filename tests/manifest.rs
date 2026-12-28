@@ -522,3 +522,138 @@ fn pinned_joint_result_does_not_pin_optional_cache_metadata() {
     drop((first, second));
     assert_eq!(budget.in_use(), 0);
 }
+
+#[test]
+fn a_lost_manifest_does_not_revive_on_recalibration() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct Host(AtomicBool, AtomicUsize);
+    impl WorkspaceFiles for Host {
+        fn current(&self) -> bool {
+            self.0.load(SeqCst)
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            self.1.fetch_add(1, SeqCst);
+            Ok("saved".into())
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f("file:///w/x")
+        }
+    }
+    let files = Arc::new(Host(AtomicBool::new(true), AtomicUsize::new(0)));
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(2_000_000))).unwrap();
+    let session = rt.session("s").unwrap();
+    let old = session.handle_with_files(files.clone());
+    let r = old.revision();
+    files.0.store(false, SeqCst);
+    assert_eq!(old.revision(), u64::MAX);
+    files.0.store(true, SeqCst);
+    let new = session.handle_with_files(files.clone());
+    assert_eq!(new.revision(), r);
+    assert!(matches!(old.read("s", "file:///w/x"), Err(Error::Stale)));
+    assert_eq!(files.1.load(SeqCst), 0);
+    assert_eq!(new.read("s", "file:///w/x").unwrap().text.as_ref(), "saved");
+}
+
+#[test]
+fn trusted_epoch_is_optional_and_checked_on_both_sides_of_a_read() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    struct Changing {
+        epoch: AtomicU64,
+        reads: AtomicUsize,
+    }
+    impl WorkspaceFiles for Changing {
+        fn trusted_epoch(&self) -> Option<u64> {
+            match self.epoch.load(SeqCst) {
+                0 => None,
+                n => Some(n),
+            }
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f("file:///w/x")
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, SeqCst);
+            self.epoch.fetch_add(1, SeqCst);
+            Ok("saved".into())
+        }
+    }
+    assert_eq!(Files.trusted_epoch(), None);
+    let files = Arc::new(Changing {
+        epoch: 1.into(),
+        reads: 0.into(),
+    });
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(2_000_000))).unwrap();
+    let session = rt.session("s").unwrap();
+    let bind = || session.handle_with_files(files.clone());
+    let old = bind();
+    files.epoch.store(2, SeqCst);
+    assert!(matches!(old.read("s", "file:///w/x"), Err(Error::Stale)));
+    assert_eq!(files.reads.load(SeqCst), 0);
+    let changed = bind();
+    assert!(matches!(
+        changed.read("s", "file:///w/x"),
+        Err(Error::Stale)
+    ));
+    assert_eq!(files.reads.load(SeqCst), 1);
+    let lost = bind();
+    files.epoch.store(0, SeqCst);
+    assert_eq!(lost.revision(), u64::MAX);
+    let during_recovery = bind();
+    files.epoch.store(4, SeqCst);
+    assert_eq!(during_recovery.revision(), u64::MAX);
+    let fresh = bind();
+    let rev = fresh.revision();
+    let result = fresh.visit_files("s", rev, &Cancellation::default(), &mut |_| {
+        files.epoch.store(5, SeqCst);
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Stale));
+    let rebound = bind();
+    assert_eq!(rebound.revision(), session.revision());
+    rt.revoke();
+    assert!(rebound.read("s", "file:///w/x").is_err());
+    assert_eq!(files.reads.load(SeqCst), 1);
+}
+
+#[test]
+fn stale_origin_is_distinct_from_a_stale_visitor() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    struct Once(AtomicBool);
+    impl WorkspaceFiles for Once {
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            if self.0.swap(false, SeqCst) {
+                return Err(Error::Stale);
+            }
+            Ok("fresh".into())
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            if self.0.swap(false, SeqCst) {
+                return Err(Error::Stale);
+            }
+            f("file:///w/x")
+        }
+    }
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(2_000_000))).unwrap();
+    let s = rt.session("s").unwrap();
+    let files = Arc::new(Once(false.into()));
+    let bind = || s.handle_with_files(files.clone());
+    let h = bind();
+    let c = Cancellation::default();
+    let rev = h.revision();
+    assert_eq!(
+        h.visit_files("s", rev, &c, &mut |_| Err(Error::Stale)),
+        Err(Error::Stale)
+    );
+    assert_eq!(h.revision(), rev);
+    files.0.store(true, SeqCst);
+    assert!(matches!(h.read("s", "file:///w/x"), Err(Error::Stale)));
+    assert_eq!(h.revision(), u64::MAX);
+    let fresh = bind();
+    files.0.store(true, SeqCst);
+    assert_eq!(
+        fresh.visit_files("s", rev, &c, &mut |_| Ok(())),
+        Err(Error::Stale)
+    );
+    assert_eq!(fresh.revision(), u64::MAX);
+    assert!(bind().read("s", "file:///w/x").is_ok());
+}

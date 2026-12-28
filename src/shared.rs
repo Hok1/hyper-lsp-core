@@ -902,6 +902,13 @@ pub struct AnalyzedSnapshot {
     pub facts: Arc<Facts>,
     _source: Option<Lease>,
 }
+/// Hold this pair while consuming the text. A miss can be parsed directly
+/// from the same snapshot. A clone of the source needs its own allowance.
+pub struct CachedSnapshot {
+    pub snapshot: crate::Snapshot,
+    pub facts: Option<Arc<Facts>>,
+    _source: Lease,
+}
 struct BoundFiles {
     session: Arc<Session>,
     revision: u64,
@@ -1138,6 +1145,76 @@ impl BoundFiles {
     }
 }
 impl HostServices for BoundFiles {
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn read_cached_facts(
+        &self,
+        session: &str,
+        id: &Analysis,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<CachedSnapshot> {
+        self.check(session)?;
+        let rt = &self.session.rt;
+        rt.host.check(uri)?;
+        let draft = {
+            let state = rt.state.lock().unwrap();
+            self.validate(&state, c)?;
+            if !state
+                .analyzers
+                .get(&id.provider)
+                .is_some_and(|a| a.id == *id)
+            {
+                return Err(Error::Denied);
+            }
+            if state.store.is_none() {
+                return Err(Error::Unavailable);
+            }
+            rt.host.has_overlay(session, uri)
+        };
+        // Even a resident saved file must still be authorized by the manifest.
+        let snapshot = if draft {
+            self.session.read(session, uri)?
+        } else {
+            let text = self.files.read(uri)?;
+            match self.session.read(session, uri) {
+                Ok(saved) if saved.text != text => return Err(Error::Stale),
+                Ok(saved) => saved,
+                Err(Error::Missing) => crate::Snapshot {
+                    text,
+                    version: 1,
+                    revision: self.revision,
+                },
+                Err(e) => return Err(e),
+            }
+        };
+        self.check(session)?;
+        let source = self.reserve(snapshot.text.len())?;
+        let hit = if draft {
+            None
+        } else {
+            let digest = source_digest(snapshot.text.as_bytes())?;
+            let mut state = rt.state.lock().unwrap();
+            self.validate(&state, c)?;
+            let store = state.store.as_mut().ok_or(Error::Unavailable)?;
+            store.probe(&rt.budget, id, uri, &digest)?
+        };
+        let facts = hit.map(|(data, lease)| {
+            let mut fingerprint = DefaultHasher::new();
+            snapshot.text.hash(&mut fingerprint);
+            Arc::new(Facts {
+                fingerprint: fingerprint.finish(),
+                data,
+                _lease: lease,
+            })
+        });
+        self.check(session)?;
+        self.validate(&rt.state.lock().unwrap(), c)?;
+        Ok(CachedSnapshot {
+            snapshot,
+            facts,
+            _source: source,
+        })
+    }
     fn file_facts(
         &self,
         session: &str,

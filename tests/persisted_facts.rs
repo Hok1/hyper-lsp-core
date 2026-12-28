@@ -1065,13 +1065,138 @@ fn lookup_only_returns_authorized_text_without_filling_a_miss() {
     let s = rt.session("s").unwrap();
     for text in ["bravo", "alpha"] {
         let h = s.handle_with_files(Arc::new(Source(text)));
-        let pair = h.read_with_facts("s", &p, X, &c).unwrap();
+        let pair = h.read_cached_facts("s", &p, X, &c).unwrap();
         assert_eq!(pair.snapshot.text.as_ref(), text);
+        assert_eq!(pair.facts.is_some(), text == "alpha");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "miss must not extract");
         assert_eq!(rt.cache_stats().unwrap().writes, 0);
     }
     assert_eq!(rt.cache_stats().unwrap().hits, 1);
 }
+
+#[test]
+fn lookup_only_checks_authority_and_releases_each_page() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+    let p = key("java");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, p.clone(), &calls);
+    let c = Cancellation::default();
+    let a = rt.session("a").unwrap();
+    let b = rt.session("b").unwrap();
+    let files = Arc::new(Counted::default());
+    let h = a.handle_with_files(files.clone());
+    let other = b.handle_with_files(files.clone());
+    let last = format!("{ROOT}049.rs");
+    drop(h.file_facts("a", &p, &last, &c).unwrap());
+    let base = budget.in_use();
+    for i in 0..50 {
+        let uri = format!("{ROOT}{i:03}.rs");
+        let pair = h.read_cached_facts("a", &p, &uri, &c).unwrap();
+        assert_eq!(pair.facts.is_some(), i == 49);
+        assert!(budget.in_use() >= base + pair.snapshot.text.len());
+        drop(pair);
+        assert_eq!(budget.in_use(), base);
+    }
+    assert_eq!(files.reads.load(Ordering::Relaxed), 51);
+    assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    assert_eq!(rt.cache_stats().unwrap().hits, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hold = budget.reserve(2_000_000 - base - 20).unwrap();
+    let miss = h.read_cached_facts("a", &p, &last, &c).unwrap();
+    assert!(miss.facts.is_none());
+    drop((miss, hold));
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: Document {
+            uri: last.clone(),
+            version: 2,
+        },
+        text: "draft".into(),
+    }])
+    .unwrap();
+    assert!(matches!(
+        h.read_cached_facts("a", &p, &last, &c),
+        Err(Error::Stale)
+    ));
+    let draft = a.handle_with_files(files.clone());
+    let pair = draft.read_cached_facts("a", &p, &last, &c).unwrap();
+    assert_eq!(pair.snapshot.text.as_ref(), "draft");
+    assert!(pair.facts.is_none());
+    drop(pair);
+    let clean = other.read_cached_facts("b", &p, &last, &c).unwrap();
+    assert!(
+        clean
+            .facts
+            .as_ref()
+            .unwrap()
+            .as_slice()
+            .ends_with(b"item049.rs")
+    );
+    drop(clean);
+    files.deny.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        other.read_cached_facts("b", &p, &last, &c),
+        Err(Error::Denied)
+    ));
+    c.cancel();
+    assert!(matches!(
+        other.read_cached_facts("b", &p, &last, &c),
+        Err(Error::Cancelled)
+    ));
+    rt.try_revoke().unwrap();
+    assert_eq!(budget.in_use(), 0);
+    assert!(
+        draft
+            .read_cached_facts("a", &p, &last, &Cancellation::default())
+            .is_err()
+    );
+}
+#[test]
+fn lookup_only_rejects_a_change_inside_the_manifest_read() {
+    struct Changing(Box<dyn Fn() + Send + Sync>);
+    impl WorkspaceFiles for Changing {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f(X)
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            (self.0)();
+            Ok("alpha".into())
+        }
+    }
+    let dir = CacheDir::new();
+    let rt = Arc::new(dir.open());
+    let p = key("p");
+    let calls = Arc::new(AtomicUsize::new(0));
+    install(&rt, p.clone(), &calls);
+    let s = rt.session("s").unwrap();
+    rt.apply(&[save(X, "alpha")]).unwrap();
+    read(&s, &p, X).unwrap();
+    let c = Cancellation::default();
+    let changed = s.handle_with_files(Arc::new(Source("bravo")));
+    assert!(matches!(
+        changed.read_cached_facts("s", &p, X, &c),
+        Err(Error::Stale)
+    ));
+    for action in ["cancel", "invalidate", "revoke"] {
+        let c = Cancellation::default();
+        let token = c.clone();
+        let owner = rt.clone();
+        let id = p.clone();
+        let h = s.handle_with_files(Arc::new(Changing(Box::new(move || match action {
+            "cancel" => token.cancel(),
+            "invalidate" => owner.invalidate(&id, &[X]).unwrap(),
+            _ => owner.try_revoke().unwrap(),
+        }))));
+        assert!(matches!(
+            h.read_cached_facts("s", &p, X, &c),
+            Err(Error::Cancelled | Error::Stale | Error::Denied)
+        ));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn authorized_nonresident_facts_reuse_and_reconfirm() {
     let dir = CacheDir::new();

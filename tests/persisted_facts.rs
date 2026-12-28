@@ -2227,3 +2227,120 @@ fn idle_verified_hits_yield_to_other_worktrees_and_direct_host_reservations() {
 }
 #[path = "support/ready.rs"]
 mod ready;
+
+#[test]
+fn managed_layout_separates_keys_without_rewriting_existing_facts() {
+    for legacy in [true, false] {
+        let dir = CacheDir::new();
+        let p = key("rust");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let path = dir.0.join("index-v1.sqlite");
+        for pass in 0..3 {
+            let stats = {
+                let rt = if (legacy && pass == 0) || (!legacy && pass == 2) {
+                    dir.open()
+                } else {
+                    Runtime::open_managed(
+                        SCOPE,
+                        ROOT,
+                        Arc::new(Budget::new(2_000_000)),
+                        &dir.0,
+                        3 << 30,
+                    )
+                    .unwrap()
+                };
+                let n = calls.clone();
+                rt.install(p.clone(), 300_000, move |_, text, _| {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![text.as_bytes()[0]; 210_000])
+                })
+                .unwrap();
+                let text = if pass == 2 { "bravo" } else { "alpha" };
+                rt.apply(&[save(X, text)]).unwrap();
+                let session = rt.session("s").unwrap();
+                let view = session.view(&p, X).unwrap();
+                let facts = session
+                    .facts_batch(&[view], &Cancellation::default())
+                    .unwrap();
+                assert_eq!(facts[0].as_slice(), vec![text.as_bytes()[0]; 210_000]);
+                rt.cache_stats().unwrap()
+            };
+            assert_eq!(stats.hits, u64::from(pass == 1));
+            assert_eq!(stats.writes, u64::from(pass != 1));
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let (wr,integrity):(bool,String)=db.query_row(
+                "SELECT wr,(SELECT integrity_check FROM pragma_integrity_check) FROM pragma_table_list WHERE name='shared_facts_v1'",[],
+                |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(wr, legacy, "must retain the initial physical layout");
+            assert_eq!(integrity, "ok");
+            assert!(!dir.0.join("index-v1.sqlite-journal").exists());
+            println!(
+                "layout legacy={legacy} pass={pass} bytes={} hits={} writes={}",
+                stats.database_bytes, stats.hits, stats.writes
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[test]
+fn managed_secondary_index_rolls_back_with_the_rows_after_an_insert_error() {
+    let dir = CacheDir::new();
+    let db_path = dir.0.join("index-v1.sqlite");
+    let p = key("rust");
+    let open = || {
+        Runtime::open_managed(
+            SCOPE,
+            ROOT,
+            Arc::new(Budget::new(2_000_000)),
+            &dir.0,
+            3 << 30,
+        )
+        .unwrap()
+    };
+    drop(open());
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON shared_facts_v1
+             WHEN (SELECT count(*) FROM shared_facts_v1)=1 BEGIN SELECT RAISE(ABORT,'second'); END;").unwrap();
+    }
+    for pass in 0..3 {
+        {
+            let rt = open();
+            rt.install(p.clone(), 300_000, |_, text, _| {
+                Ok(vec![text.as_bytes()[0]; 210_000])
+            })
+            .unwrap();
+            rt.apply(&[save(X, "a"), save(Y, "b")]).unwrap();
+            let s = rt.session("s").unwrap();
+            let batch = s.facts_batch(
+                &[s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()],
+                &Cancellation::default(),
+            );
+            if pass == 0 {
+                assert!(batch.is_err())
+            } else {
+                let rows = batch.unwrap();
+                assert_eq!(rows[0].as_slice(), vec![b'a'; 210_000]);
+                assert_eq!(rows[1].as_slice(), vec![b'b'; 210_000]);
+            }
+            let stats = rt.cache_stats().unwrap();
+            assert_eq!((stats.writes, stats.hits), [(0, 0), (2, 0), (0, 2)][pass]);
+        }
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        if pass == 0 {
+            db.execute_batch("DROP TRIGGER fail_second;").unwrap();
+        }
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM shared_facts_v1", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            if pass == 0 { 0 } else { 2 }
+        );
+    }
+}

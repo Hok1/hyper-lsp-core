@@ -145,6 +145,9 @@ pub trait LanguageProvider: Send + Sync {
     fn query(&self, h: &Handle, r: &Request, c: &Cancellation, receiver: &mut dyn FnMut(Page));
 }
 pub fn collect(p: &dyn LanguageProvider, h: &Handle, r: &Request, c: &Cancellation) -> Page {
+    if c.cancelled() {
+        return r.page(Status::Cancelled, vec![]);
+    }
     let guard = Delivery::begin(h, r, c);
     let mut result = None;
     p.query(h, r, c, &mut |page| {
@@ -269,7 +272,11 @@ impl<'a> Delivery<'a> {
             h,
             r,
             c,
-            original: r.document.as_ref().map(|d| h.read(&r.session_id, &d.uri)),
+            original: r
+                .document
+                .as_ref()
+                .filter(|_| !c.cancelled())
+                .map(|d| h.read(&r.session_id, &d.uri)),
         }
     }
     pub fn finish(self, page: Page) -> Page {

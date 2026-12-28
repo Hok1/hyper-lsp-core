@@ -132,6 +132,13 @@ impl Store {
             if owner != identity || !clean {
                 return Err(Error::Denied);
             }
+            // A legacy explicitly bounded caller must not fence an intact
+            // managed database just because its own allowance is smaller.
+            if let Policy::Bounded(limit) = policy
+                && db.metadata().map_err(|_| Error::Unavailable)?.len() > limit / 3
+            {
+                return Err(Error::BudgetExceeded);
+            }
         }
         let managed = match policy {
             Policy::Managed(floor) => Some(space::Volume::new(dir, floor)),

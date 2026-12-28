@@ -17,12 +17,12 @@ pub(super) fn after_insert() {
 const PHASE: &str = "HYPER_CORE_INTERRUPTION_PHASE";
 const GRANT: &str = "work/tree/grant1";
 fn open(dir: &Path, grant: &str) -> crate::Result<Runtime> {
-    Runtime::open_cached(
+    Runtime::open_managed(
         grant,
         "file:///test/",
         Arc::new(Budget::new(4_000_000)),
         dir,
-        4_000_000,
+        3 << 30,
     )
 }
 

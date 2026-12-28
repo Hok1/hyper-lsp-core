@@ -595,6 +595,28 @@ fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
 }
 
 #[test]
+fn soft_target_never_rejects_live_worktrees_or_removes_user_files() {
+    use hyper_lsp_core::index::trim_idle_caches;
+    let first = CacheDir::new();
+    let second = CacheDir::new();
+    let dirs = [first.0.clone(), second.0.clone()];
+    let user = second.0.join("unrelated.java");
+    std::fs::write(&user, "untouched").unwrap();
+    let a = first.open();
+    let b = second.open();
+    let live = a.cache_stats().unwrap().database_bytes;
+    assert!(trim_idle_caches(&dirs, 0).unwrap() >= 2 * live);
+    drop(b);
+    assert_eq!(trim_idle_caches(&dirs, 0), Ok(live));
+    assert!(first.0.join("index-v1.sqlite").exists());
+    assert!(!second.0.join("index-v1.sqlite").exists());
+    assert_eq!(std::fs::read_to_string(user).unwrap(), "untouched");
+    a.try_revoke().unwrap();
+    assert!(trim_idle_caches(&dirs, 0).unwrap() > 0);
+    assert!(first.0.join("index-v1.sqlite").exists());
+}
+
+#[test]
 fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
     let dir = CacheDir::new();
     let budget = Arc::new(Budget::new(8_000_000));
@@ -602,6 +624,12 @@ fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
     let p = key("java");
     let c = Cancellation::default();
     for pass in 0..2 {
+        if pass == 1 {
+            assert!(matches!(
+                Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000),
+                Err(Error::BudgetExceeded)
+            ));
+        }
         let rt = Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
         let n = calls.clone();
         rt.install(p.clone(), 550_000, move |_, _, _| {

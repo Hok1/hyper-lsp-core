@@ -2344,3 +2344,6 @@ fn managed_secondary_index_rolls_back_with_the_rows_after_an_insert_error() {
         );
     }
 }
+
+#[path = "support/parallel_batch.rs"]
+mod parallel_batch;

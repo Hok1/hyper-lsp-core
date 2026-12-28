@@ -163,12 +163,19 @@ impl Store {
         if let Policy::Bounded(disk) = policy {
             index.limit_bytes(disk / 3)?;
         }
-        index.0.execute_batch(
+        // A separate primary-key index avoids traversing large payloads
+        // during key searches. Never rebuild an existing table on open.
+        let layout = if managed.is_some() {
+            ""
+        } else {
+            " WITHOUT ROWID"
+        };
+        index.0.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS shared_facts_v1(
             uri TEXT NOT NULL, provider TEXT NOT NULL, version INTEGER NOT NULL,
             config TEXT NOT NULL, source BLOB NOT NULL, payload BLOB NOT NULL,
-            checksum BLOB NOT NULL, PRIMARY KEY(uri,provider)) WITHOUT ROWID;",
-        )?;
+            checksum BLOB NOT NULL, PRIMARY KEY(uri,provider)){layout};"
+        ))?;
         Ok(Self {
             domain: digest(identity.as_bytes())?,
             managed,

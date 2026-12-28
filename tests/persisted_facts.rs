@@ -2282,3 +2282,65 @@ fn managed_layout_separates_keys_without_rewriting_existing_facts() {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
+
+#[test]
+fn managed_secondary_index_rolls_back_with_the_rows_after_an_insert_error() {
+    let dir = CacheDir::new();
+    let db_path = dir.0.join("index-v1.sqlite");
+    let p = key("rust");
+    let open = || {
+        Runtime::open_managed(
+            SCOPE,
+            ROOT,
+            Arc::new(Budget::new(2_000_000)),
+            &dir.0,
+            3 << 30,
+        )
+        .unwrap()
+    };
+    drop(open());
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON shared_facts_v1
+             WHEN (SELECT count(*) FROM shared_facts_v1)=1 BEGIN SELECT RAISE(ABORT,'second'); END;").unwrap();
+    }
+    for pass in 0..3 {
+        {
+            let rt = open();
+            rt.install(p.clone(), 300_000, |_, text, _| {
+                Ok(vec![text.as_bytes()[0]; 210_000])
+            })
+            .unwrap();
+            rt.apply(&[save(X, "a"), save(Y, "b")]).unwrap();
+            let s = rt.session("s").unwrap();
+            let batch = s.facts_batch(
+                &[s.view(&p, X).unwrap(), s.view(&p, Y).unwrap()],
+                &Cancellation::default(),
+            );
+            if pass == 0 {
+                assert!(batch.is_err())
+            } else {
+                let rows = batch.unwrap();
+                assert_eq!(rows[0].as_slice(), vec![b'a'; 210_000]);
+                assert_eq!(rows[1].as_slice(), vec![b'b'; 210_000]);
+            }
+            let stats = rt.cache_stats().unwrap();
+            assert_eq!((stats.writes, stats.hits), [(0, 0), (2, 0), (0, 2)][pass]);
+        }
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        if pass == 0 {
+            db.execute_batch("DROP TRIGGER fail_second;").unwrap();
+        }
+        assert_eq!(
+            db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM shared_facts_v1", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            if pass == 0 { 0 } else { 2 }
+        );
+    }
+}

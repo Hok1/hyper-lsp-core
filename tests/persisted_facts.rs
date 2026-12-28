@@ -1048,6 +1048,31 @@ impl WorkspaceFiles for Source {
     }
 }
 #[test]
+fn lookup_only_returns_authorized_text_without_filling_a_miss() {
+    let dir = CacheDir::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("java");
+    let c = Cancellation::default();
+    {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        let s = rt.session("s").unwrap();
+        let h = s.handle_with_files(Arc::new(Source("alpha")));
+        h.file_facts("s", &p, X, &c).unwrap();
+    }
+    let rt = dir.open();
+    install(&rt, p.clone(), &calls);
+    let s = rt.session("s").unwrap();
+    for text in ["bravo", "alpha"] {
+        let h = s.handle_with_files(Arc::new(Source(text)));
+        let pair = h.read_with_facts("s", &p, X, &c).unwrap();
+        assert_eq!(pair.snapshot.text.as_ref(), text);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "miss must not extract");
+        assert_eq!(rt.cache_stats().unwrap().writes, 0);
+    }
+    assert_eq!(rt.cache_stats().unwrap().hits, 1);
+}
+#[test]
 fn authorized_nonresident_facts_reuse_and_reconfirm() {
     let dir = CacheDir::new();
     let calls = Arc::new(AtomicUsize::new(0));

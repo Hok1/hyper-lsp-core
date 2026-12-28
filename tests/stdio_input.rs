@@ -92,3 +92,122 @@ fn definitions_resolve_at_the_end_of_large_utf8_open_and_change() {
     }
     assert!(matches!(h.read("S1", URI), Err(Error::Missing)));
 }
+
+#[test]
+fn malformed_frames_cannot_reach_the_dispatcher() {
+    let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+    let n = hello.len();
+    for (header, body) in [
+        ("18446744073709551615".to_owned(), hello.to_owned()),
+        ("18446744073709551616".to_owned(), hello.to_owned()),
+        (format!("+{n}"), hello.to_owned()),
+        ((n + 1).to_string(), hello.to_owned()),
+        (format!("{n}\r\ncontent-length: {n}"), hello.to_owned()),
+        ((n * 2).to_string(), hello.repeat(2)),
+        ((n - 1).to_string(), hello.to_owned()),
+        (
+            format!("{n}\r\nLong: {}", "a".repeat(8192)),
+            hello.to_owned(),
+        ),
+    ] {
+        let input = format!("Content-Length: {header}\r\n\r\n{body}");
+        let mut output = Vec::new();
+        let h = conformance::fixture_host().1;
+        assert!(protocol::serve(&Tail, &h, "S1", input.as_bytes(), &mut output).is_err());
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn a_body_read_reports_memory_pressure_instead_of_disconnect() {
+    use std::io::{self, Read};
+    struct Pressure;
+    impl Read for Pressure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::OutOfMemory.into())
+        }
+    }
+    let input = b"Content-Length: 2000000\r\n\r\n{\"a\":"
+        .as_slice()
+        .chain(io::BufReader::new(Pressure));
+    let err = protocol::serve(
+        &Tail,
+        &conformance::fixture_host().1,
+        "S1",
+        input,
+        io::sink(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+}
+
+#[test]
+fn two_dense_short_arrays_do_not_both_queue_behind_a_busy_query() {
+    use std::{
+        io::{self, Read},
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    struct Busy(Mutex<mpsc::Receiver<()>>);
+    impl LanguageProvider for Busy {
+        fn describe(&self) -> Description {
+            Description {
+                operations: vec![Operation::WorkspaceSymbol],
+                ..Tail.describe()
+            }
+        }
+        fn attach(&self, _: &str, _: Value, _: usize) -> Result<Handle> {
+            unreachable!()
+        }
+        fn query(&self, _: &Handle, q: &Request, _: &Cancellation, send: &mut dyn FnMut(Page)) {
+            let events = self.0.lock().unwrap();
+            // The reader got as far as the second dense JSON message.
+            events.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(1)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            send(q.page(Status::Ok, vec![]));
+        }
+    }
+    struct Marker(mpsc::Sender<()>);
+    impl Read for Marker {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.0.send(()).unwrap();
+            Ok(0)
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let mut before = init();
+    push(
+        &mut before,
+        json!({"jsonrpc":"2.0","method":"workspace/symbol","id":2,"params":{"query":""}}),
+    );
+    let mut dense = vec![];
+    push(
+        &mut dense,
+        json!({"jsonrpc":"2.0","method":"example/ignore","params":vec![0;50000]}),
+    );
+    assert!(dense.len() < 1024 * 1024);
+    let mut after = vec![];
+    push(
+        &mut after,
+        json!({"jsonrpc":"2.0","method":"shutdown","id":3}),
+    );
+    push(&mut after, json!({"jsonrpc":"2.0","method":"exit"}));
+    let stream = before
+        .as_slice()
+        .chain(dense.as_slice())
+        .chain(Marker(tx.clone()))
+        .chain(dense.as_slice())
+        .chain(Marker(tx))
+        .chain(after.as_slice());
+    protocol::serve(
+        &Busy(Mutex::new(rx)),
+        &conformance::fixture_host().1,
+        "S1",
+        io::BufReader::new(stream),
+        io::sink(),
+    )
+    .unwrap();
+}

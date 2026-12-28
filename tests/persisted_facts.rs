@@ -595,6 +595,42 @@ fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
 }
 
 #[test]
+fn maintenance_conflict_never_fences_a_clean_grant() {
+    let dir = CacheDir::new();
+    let p = key("java");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open = || {
+        Runtime::open_managed(
+            SCOPE,
+            ROOT,
+            Arc::new(Budget::new(2_000_000)),
+            &dir.0,
+            3 << 30,
+        )
+    };
+    {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        rt.apply(&[save(X, "alpha")]).unwrap();
+        read(&rt.session("s").unwrap(), &p, X).unwrap();
+    }
+    let gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.0.join(".hyper-v1.lock"))
+        .unwrap();
+    gate.try_lock().unwrap();
+    assert!(matches!(open(), Err(Error::Conflict)));
+    drop(gate);
+    let rt = open().expect("a maintenance race must not retire a clean database");
+    install(&rt, p.clone(), &calls);
+    rt.apply(&[save(X, "alpha")]).unwrap();
+    read(&rt.session("s").unwrap(), &p, X).unwrap();
+    assert_eq!(rt.cache_stats().unwrap().hits, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn soft_target_never_rejects_live_worktrees_or_removes_user_files() {
     use hyper_lsp_core::index::trim_idle_caches;
     let first = CacheDir::new();

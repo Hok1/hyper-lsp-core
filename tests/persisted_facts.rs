@@ -2344,3 +2344,61 @@ fn managed_secondary_index_rolls_back_with_the_rows_after_an_insert_error() {
         );
     }
 }
+
+// Legacy provider fallback only for the negative control.
+trait BeforeInline {
+    fn candidate_keys(&mut self, keys: &[String]) -> Result<()>;
+}
+impl BeforeInline for FactWriter<'_> {
+    fn candidate_keys(&mut self, _: &[String]) -> Result<()> {
+        Ok(())
+    }
+}
+#[test]
+fn cold_projection_and_payload_publish_together_without_second_extraction() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("p");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    rt.install_elastic(id.clone(), move |_, text, _, out| {
+        count.fetch_add(1, Ordering::Relaxed);
+        out.candidate_keys(&[text.to_owned()])?;
+        out.append(text.as_bytes())
+    })
+    .unwrap();
+    let session = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    rt.apply(&[save(X, "alpha"), save(Y, "omega")]).unwrap();
+    let batch = || session.facts_batch(&[session.view(&id, X)?, session.view(&id, Y)?], &c);
+    batch().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    let check = || {
+        db.query_row("SELECT count(*) FROM candidate_lookup k JOIN candidate_doc d ON d.id=k.id JOIN shared_facts_v1 f USING(uri,provider) WHERE CAST(f.payload AS TEXT)=k.k",[], |r|r.get::<_,usize>(0)).unwrap_or_default()
+    };
+    assert_eq!(check(), 2);
+    db.execute_batch("CREATE TRIGGER stop_key BEFORE INSERT ON candidate_lookup WHEN NEW.k='zeta' BEGIN SELECT RAISE(ABORT,'key failure'); END;").unwrap();
+    rt.apply(&[save(X, "beta"), save(Y, "zeta")]).unwrap();
+    assert!(batch().is_err());
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM shared_facts_v1 WHERE CAST(payload AS TEXT) IN ('beta','zeta')",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER stop_key").unwrap();
+    batch().unwrap();
+    assert_eq!(check(), 2);
+    rt.try_revoke().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM candidate_lookup", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+}

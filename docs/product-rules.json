@@ -106,5 +106,55 @@
     "boundary": "inline_segments_preserve_tail_and_expire_only_the_replaced_file",
     "path": "src/index/store.rs",
     "statement": "let mut key=tx.prepare_cached(\"INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING\")?;"
+  },
+  {
+    "rule": "bound-candidate-0",
+    "scope": "segment integrity",
+    "unit": "document ids per physical segment",
+    "basis": "Existing candidate-segment storage format",
+    "effect": "No result cap; search all covered segments",
+    "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
+    "path": "src/index/store.rs",
+    "statement": "if id / 32 != segment {"
+  },
+  {
+    "rule": "bound-candidate-1",
+    "scope": "unknown URI vector capacity including growth",
+    "unit": "bytes",
+    "basis": "Use spare shared lease only",
+    "effect": "On pressure discard proof, use complete authorized path",
+    "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
+    "path": "src/shared_candidates.rs",
+    "statement": "budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;"
+  },
+  {
+    "rule": "bound-candidate-2",
+    "scope": "scope and 256 B per active segment for bitmap and map overhead",
+    "unit": "bytes",
+    "basis": "Use spare shared lease only",
+    "effect": "On pressure discard proof, use complete authorized path",
+    "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
+    "path": "src/shared_candidates.rs",
+    "statement": "let budget = &self.session.rt.budget;"
+  },
+  {
+    "rule": "bound-candidate-3",
+    "scope": "document reconstruction",
+    "unit": "document ids per physical segment",
+    "basis": "Existing candidate-segment storage format",
+    "effect": "No result cap; search all covered segments",
+    "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
+    "path": "src/shared_candidates.rs",
+    "statement": "let doc = segment * 32 + u64::from(matches.trailing_zeros());"
+  },
+  {
+    "rule": "bound-candidate-4",
+    "scope": "membership intersection",
+    "unit": "document ids per physical segment",
+    "basis": "Existing candidate-segment storage format",
+    "effect": "No result cap; search all covered segments",
+    "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
+    "path": "src/shared_candidates.rs",
+    "statement": "let slot = match scope.segments.entry(doc / 32) {"
   }
 ]

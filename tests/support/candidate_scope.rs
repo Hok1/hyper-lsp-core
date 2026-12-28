@@ -27,10 +27,10 @@ trait BeforeScope {
         session: &str,
         id: &Analysis,
         c: &Cancellation,
-    ) -> Result<Option<()>>;
+    ) -> Result<Option<bool>>;
 }
 impl BeforeScope for Handle {
-    fn prepare_candidates(&self, _: &str, _: &Analysis, _: &Cancellation) -> Result<Option<()>> {
+    fn prepare_candidates(&self, _: &str, _: &Analysis, _: &Cancellation) -> Result<Option<bool>> {
         Ok(None)
     }
 }
@@ -74,5 +74,5 @@ fn ready_candidates_keep_drafts_and_require_language_proof() {
         .prepare_candidates("b", &id, &c)
         .unwrap()
         .expect("ready scope");
-    assert_eq!((sa, sb), ((), ()));
+    assert!(sa && sb);
 }

@@ -614,3 +614,106 @@ fn another_producer_may_fill_cache_without_expiring_proven_rows() {
     rt.invalidate(&id, &[X]).unwrap();
     assert_eq!(check(), Err(Error::Stale));
 }
+
+#[test]
+fn early_saved_reads_leave_verified_candidates_for_background_hits() {
+    struct Inputs;
+    impl WorkspaceFiles for Inputs {
+        fn trusted_epoch(&self) -> Option<u64> {
+            Some(1)
+        }
+        fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            Ok(Some(if u == X { OTHER } else { REFERENCE }))
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f(X)?;
+            f(Y)
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            Ok(if u == X { "other" } else { "R/m" }.into())
+        }
+    }
+    for route in ["background", "resident", "joint", "facts"] {
+        let dir = CacheDir::new();
+        let id = key("java");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let open = || {
+            let rt = dir.open();
+            let count = calls.clone();
+            rt.install_elastic(id.clone(), move |_, text, _, out| {
+                count.fetch_add(1, Ordering::Relaxed);
+                if out.wants_candidate_keys() {
+                    out.candidate_keys(&[text.into()])?;
+                }
+                out.append(b"unit")
+            })
+            .unwrap();
+            rt
+        };
+        let c = Cancellation::default();
+        {
+            let rt = open();
+            let s = rt.session("s").unwrap();
+            let h = s.handle_with_files(Arc::new(Inputs));
+            for u in [X, Y] {
+                if route == "joint" {
+                    h.read_with_facts("s", &id, u, &c).unwrap();
+                }
+                if route == "facts" {
+                    h.file_facts("s", &id, u, &c).unwrap();
+                }
+            }
+            rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+            let views = [X, Y].map(|u| s.view(&id, u).unwrap());
+            if route == "resident" {
+                for v in &views {
+                    s.facts(v, &c).unwrap();
+                }
+            }
+            s.facts_batch(&views, &c).unwrap();
+            assert_eq!(rt.cache_stats().unwrap().writes, 2);
+        }
+        let rt = open();
+        let s = rt.session("new").unwrap();
+        let h = s.handle_with_files(Arc::new(Inputs));
+        let scope = h.prepare_candidates("new", &id, &c).unwrap();
+        let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+        for table in [
+            "shared_facts_v1",
+            "candidate_doc",
+            "candidate_check",
+            "candidate_lookup",
+        ] {
+            let rows = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                r.get::<_, usize>(0)
+            });
+            println!("handoff {route} {table} {rows:?}");
+        }
+        let scope = scope.expect("early write must be selectable");
+        for _ in 0..2 {
+            let mut hits = vec![];
+            let keys = ["R/m".to_string()];
+            let q = CandidateQuery {
+                session: "new",
+                revision: h.revision(),
+                analysis: &id,
+                proven_keys: Some(&keys),
+            };
+            assert!(
+                h.visit_candidates(&scope, q, &c, &mut |uri| {
+                    hits.push(uri.to_owned());
+                    Ok(())
+                })
+                .unwrap()
+            );
+            assert_eq!(hits, [Y]);
+            assert!(
+                h.read_cached_facts("new", &id, Y, &c)
+                    .unwrap()
+                    .facts
+                    .is_some()
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+}

@@ -122,3 +122,38 @@ label live-only analysis as persisted.
    the retired grant. Measure cold indexing through verified readiness, first
    navigation after readiness, repeated navigation and reopening separately.
    Do not insert a hidden warm-up query.
+
+## Windows disk management
+
+For the Desktop path, use a registered private directory for each worktree and
+grant. Open it with `Runtime::open_managed(scope, root, budget, dir, min_free_bytes)`.
+For a host reserving 3 GiB on that volume, pass `3_u64 << 30`. Do not pass a
+project size. `open_cached` remains available to independent consumers that
+explicitly request a fixed allowance, including its legacy journal split.
+Existing healthy databases keep their schema, page size and rows. No conversion
+or deletion is required. Never retry a failed grant as another project.
+
+Run `index::trim_idle_caches(&registered, index::GLOBAL_BYTES)` from host
+maintenance outside request locks. The returned byte count can exceed the
+target when all eligible caches are active. It is not an admission test.
+Use only known rebuildable private caches. Never supply source directories.
+Exclude the pending worktree before it acquires its lease. Registered databases
+that are locked, fenced, unrecognized or accompanied by recovery files are
+protected. Cleanup does not enumerate the filesystem for other candidates.
+
+On each managed transaction, check space available to the current user on the
+cache volume. Account for each original page plus its 8-byte record overhead
+and two 4096-byte Windows sectors for alignment and spill headers. A 4 MiB
+margin covers small filesystem and SQLite bookkeeping changes. Bound SQLite
+growth for this transaction by twice input bytes plus 256 KiB per row for
+splits. These are protective estimates. They do not allocate RAM or define
+a total project size. `database_limit` estimates capacity at sampling time,
+not a guarantee or an assertion of full coverage.
+
+Concurrent managed writers in the process subtract outstanding claims, even
+across volumes. This is conservative. Other processes can still consume space
+between a check and a write. SQLite FULL remains a transaction failure.
+On BudgetExceeded, stop the background job and expose incomplete progress.
+Keep authorized on-demand analysis available. Reclaim idle caches and retry
+only after checking space and grant again. A failed invalidation or revocation
+fences the grant even when the old bytes cannot be physically cleared.

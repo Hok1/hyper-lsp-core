@@ -595,6 +595,108 @@ fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
 }
 
 #[test]
+fn maintenance_conflict_never_fences_a_clean_grant() {
+    let dir = CacheDir::new();
+    let p = key("java");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open = || {
+        Runtime::open_managed(
+            SCOPE,
+            ROOT,
+            Arc::new(Budget::new(2_000_000)),
+            &dir.0,
+            3 << 30,
+        )
+    };
+    {
+        let rt = dir.open();
+        install(&rt, p.clone(), &calls);
+        rt.apply(&[save(X, "alpha")]).unwrap();
+        read(&rt.session("s").unwrap(), &p, X).unwrap();
+    }
+    let gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.0.join(".hyper-v1.lock"))
+        .unwrap();
+    gate.try_lock().unwrap();
+    assert!(matches!(open(), Err(Error::Conflict)));
+    drop(gate);
+    let rt = open().expect("a maintenance race must not retire a clean database");
+    install(&rt, p.clone(), &calls);
+    rt.apply(&[save(X, "alpha")]).unwrap();
+    read(&rt.session("s").unwrap(), &p, X).unwrap();
+    assert_eq!(rt.cache_stats().unwrap().hits, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn soft_target_never_rejects_live_worktrees_or_removes_user_files() {
+    use hyper_lsp_core::index::trim_idle_caches;
+    let first = CacheDir::new();
+    let second = CacheDir::new();
+    let dirs = [first.0.clone(), second.0.clone()];
+    let user = second.0.join("unrelated.java");
+    std::fs::write(&user, "untouched").unwrap();
+    let a = first.open();
+    let b = second.open();
+    let live = a.cache_stats().unwrap().database_bytes;
+    assert!(trim_idle_caches(&dirs, 0).unwrap() >= 2 * live);
+    drop(b);
+    assert_eq!(trim_idle_caches(&dirs, 0), Ok(live));
+    assert!(first.0.join("index-v1.sqlite").exists());
+    assert!(!second.0.join("index-v1.sqlite").exists());
+    assert_eq!(std::fs::read_to_string(user).unwrap(), "untouched");
+    a.try_revoke().unwrap();
+    assert!(trim_idle_caches(&dirs, 0).unwrap() > 0);
+    assert!(first.0.join("index-v1.sqlite").exists());
+}
+
+#[test]
+fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(8_000_000));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("java");
+    let c = Cancellation::default();
+    for pass in 0..2 {
+        if pass == 1 {
+            assert!(matches!(
+                Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000),
+                Err(Error::BudgetExceeded)
+            ));
+        }
+        let rt = Runtime::open_managed(SCOPE, ROOT, budget.clone(), &dir.0, 3 << 30).unwrap();
+        let n = calls.clone();
+        rt.install(p.clone(), 550_000, move |_, _, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![7; 524_288])
+        })
+        .unwrap();
+        let s = rt.session("build").unwrap();
+        for batch in 0..25 {
+            let names: Vec<_> = (0..8).map(|i| format!("{ROOT}{batch}-{i}")).collect();
+            let uris: Vec<_> = names.iter().map(String::as_str).collect();
+            rt.apply(&uris.iter().map(|u| save(u, "a")).collect::<Vec<_>>())
+                .unwrap();
+            let revision = s.revision();
+            let views: Vec<_> = uris.iter().map(|u| s.view(&p, u).unwrap()).collect();
+            let results = s.facts_batch(&views, &c).unwrap();
+            assert_eq!(results.len(), 8);
+            assert!(results.iter().all(|f| f.as_slice().len() == 524_288));
+            drop((results, views));
+            rt.release_saved(&s, revision, &uris, &c).unwrap();
+        }
+        let stats = rt.cache_stats().unwrap();
+        println!("managed pass={pass} stats={stats:?} peak={}", budget.peak());
+        assert!(stats.database_bytes > 100_000_000);
+        assert_eq!(stats.hits, pass * 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 200);
+    }
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
 fn release_saved_batches_reuse_sqlite_in_one_runtime_and_after_restart() {
     let dir = CacheDir::new();
     let calls = Arc::new(AtomicUsize::new(0));

@@ -1,6 +1,6 @@
 //! File-local opaque facts in the Core-owned SQLite database.
 //! The runtime serializes publication with changes in session authority.
-use super::{Index, PROJECT_BYTES};
+use super::Index;
 use crate::digest::digest;
 use crate::{Budget, Cancellation, Error, Lease, Result, shared::Analysis};
 use rusqlite::{OptionalExtension, ffi, params};
@@ -10,6 +10,12 @@ use std::{
 };
 #[cfg(test)]
 mod interruption;
+mod space;
+
+pub(crate) enum Policy {
+    Bounded(u64),
+    Managed(u64),
+}
 
 const PAGE_CACHE_KIB: usize = 256;
 const CONNECTION_BYTES: usize = 512 * 1024;
@@ -28,6 +34,7 @@ pub struct CacheStats {
 
 pub(crate) struct Store {
     index: Index,
+    managed: Option<space::Volume>,
     domain: [u8; 32],
     exclusive: File,
     reusable: bool,
@@ -57,10 +64,10 @@ impl Store {
         scope: &str,
         root: &str,
         budget: &Budget,
-        disk: u64,
+        policy: Policy,
     ) -> Result<Self> {
         let lease = budget.reserve(CONNECTION_BYTES)?;
-        if !(512 * 1024..=PROJECT_BYTES).contains(&disk) {
+        if matches!(policy, Policy::Bounded(n) if n < 512 * 1024) {
             return Err(Error::BudgetExceeded);
         }
         if !dir.is_absolute() {
@@ -93,6 +100,9 @@ impl Store {
             .open(marker)
             .map_err(|_| Error::Unavailable)?;
         exclusive.try_lock().map_err(|_| Error::Conflict)?;
+        // A maintenance reader may already hold the directory exclusively.
+        // Resolve contention before changing the durable grant marker.
+        let directory_lock = Index::lock_directory(dir)?;
         let clean = exclusive.metadata().map_err(|_| Error::Denied)?.len() == 1;
         // A hot rollback journal can make even the read-only schema probe
         // require recovery. Do not turn a fenced grant into a memory fallback.
@@ -125,19 +135,34 @@ impl Store {
             if owner != identity || !clean {
                 return Err(Error::Denied);
             }
+            // A legacy explicitly bounded caller must not fence an intact
+            // managed database just because its own allowance is smaller.
+            if let Policy::Bounded(limit) = policy
+                && db.metadata().map_err(|_| Error::Unavailable)?.len() > limit / 3
+            {
+                return Err(Error::BudgetExceeded);
+            }
         }
+        let managed = match policy {
+            Policy::Managed(floor) => Some(space::Volume::new(dir, floor)),
+            Policy::Bounded(_) => None,
+        };
+        let _opening = managed.as_ref().map(space::Volume::opening).transpose()?;
         // Establish a durable fence before trusting any persistent facts.
         exclusive
             .set_len(0)
             .and_then(|()| exclusive.sync_all())
             .map_err(|_| Error::Denied)?;
-        let mut index = Index::open_inner(dir, &identity, true)?;
+        let mut index = Index::open_inner(dir, &identity, true, directory_lock)?;
         // Leave headroom for a rollback journal. No persistent WAL or mapping.
         index.0.execute_batch(&format!(
             "PRAGMA journal_mode=DELETE; PRAGMA mmap_size=0;
             PRAGMA cache_size=-{PAGE_CACHE_KIB}; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;"
         ))?;
-        index.limit_bytes(disk / 3)?;
+        // Only legacy callers explicitly requesting a fixed directory allowance.
+        if let Policy::Bounded(disk) = policy {
+            index.limit_bytes(disk / 3)?;
+        }
         index.0.execute_batch(
             "CREATE TABLE IF NOT EXISTS shared_facts_v1(
             uri TEXT NOT NULL, provider TEXT NOT NULL, version INTEGER NOT NULL,
@@ -146,6 +171,7 @@ impl Store {
         )?;
         Ok(Self {
             domain: digest(identity.as_bytes())?,
+            managed,
             index,
             exclusive,
             reusable: true,
@@ -174,10 +200,13 @@ impl Store {
         }
         let size: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         let pages: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
-        let limit: u64 = db.query_row("PRAGMA max_page_count", [], |r| r.get(0))?;
+        let limit = match &self.managed {
+            Some(volume) => volume.capacity(pages, size)?,
+            None => db.query_row::<u64, _, _>("PRAGMA max_page_count", [], |r| r.get(0))? * size,
+        };
         Ok(CacheStats {
             database_bytes: size * pages,
-            database_limit: size * limit,
+            database_limit: limit,
             page_cache_bytes: bytes.max(0) as usize,
             reserved_bytes: CONNECTION_BYTES,
             ..self.stats.clone()
@@ -189,6 +218,7 @@ impl Store {
     }
     pub(crate) fn retire(&mut self) -> Result<()> {
         self.reusable = false;
+        let _claim = self.admit(0)?;
         let tx = self.index.0.transaction()?;
         tx.execute("DELETE FROM shared_facts_v1", [])?;
         tx.commit()?;
@@ -202,6 +232,7 @@ impl Store {
         if uris.is_empty() && inventory.is_none() {
             return Ok(());
         }
+        let _claim = self.admit(0)?;
         let tx = self.index.0.transaction()?;
         {
             let mut stmt = tx.prepare("DELETE FROM shared_facts_v1 WHERE uri=?1")?;
@@ -236,6 +267,7 @@ impl Store {
         Ok(())
     }
     pub(crate) fn invalidate(&mut self, provider: &str, uris: &[&str]) -> Result<()> {
+        let _claim = self.admit(0)?;
         let tx = self.index.0.transaction()?;
         {
             let mut stmt =
@@ -377,6 +409,13 @@ impl Store {
             checked.push((id, uri, source, data, self.checksum(id, uri, source, data)?));
         }
         let count = checked.len();
+        let growth = checked.iter().fold(0u64, |sum, (id, uri, _, data, _)| {
+            // Include overflow pages, key bytes and b-tree splits per insert.
+            let bytes = data.len() + uri.len() + id.provider.len() + id.config.len();
+            sum.saturating_add((bytes as u64).saturating_mul(2))
+                .saturating_add(256 << 10)
+        });
+        let _claim = self.admit(growth)?;
         let tx = self.index.0.transaction()?;
         {
             let mut insert=tx.prepare_cached("INSERT OR REPLACE INTO shared_facts_v1(uri,provider,version,config,source,payload,checksum)

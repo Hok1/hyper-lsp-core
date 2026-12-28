@@ -22,9 +22,9 @@ fn current(tx: &Transaction) -> Result<u64> {
 impl Index {
     /// Use a host-owned per-workspace cache directory outside the source tree.
     pub fn open(dir: &Path, workspace: &str) -> Result<Self> {
-        Self::open_inner(dir, workspace, false)
+        Self::open_inner(dir, workspace, false, Self::lock_directory(dir)?)
     }
-    fn open_inner(dir: &Path, workspace: &str, shared_facts: bool) -> Result<Self> {
+    fn lock_directory(dir: &Path) -> Result<std::fs::File> {
         std::fs::create_dir_all(dir).map_err(|_| Error::Unavailable)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -34,6 +34,14 @@ impl Index {
             .open(dir.join(".hyper-v1.lock"))
             .map_err(|_| Error::Unavailable)?;
         lock.try_lock_shared().map_err(|_| Error::Conflict)?;
+        Ok(lock)
+    }
+    fn open_inner(
+        dir: &Path,
+        workspace: &str,
+        shared_facts: bool,
+        lock: std::fs::File,
+    ) -> Result<Self> {
         let mut db = Connection::open(dir.join("index-v1.sqlite"))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if !matches!(version, 0 | 1) {
@@ -71,9 +79,7 @@ PRAGMA user_version=1;",
         }
         refresh_derived(&tx, current(&tx)?, &Cancellation::default())?;
         tx.commit()?;
-        let mut index = Self(db, lock);
-        index.limit_bytes(PROJECT_BYTES)?;
-        Ok(index)
+        Ok(Self(db, lock))
     }
     pub fn snapshot(&self) -> Result<ReadSnapshot<'_>> {
         let tx = self.0.unchecked_transaction()?;
@@ -302,12 +308,23 @@ impl Index {
 }
 /// Only pass registered private application cache directories, never source paths.
 pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
+    trim(dirs, limit, false)
+}
+
+/// Best-effort cleanup for host-registered, rebuildable private shared caches.
+/// Return the remaining bytes even when active projects exceed the soft target.
+/// Run between jobs, never while holding an editor or dispatch lock.
+pub fn trim_idle_caches(dirs: &[std::path::PathBuf], target: u64) -> Result<u64> {
+    trim(dirs, target, true)
+}
+
+fn trim(dirs: &[std::path::PathBuf], limit: u64, managed: bool) -> Result<u64> {
     use std::fs;
     let mut total = 0u64;
     let mut entries = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for dir in dirs {
-        if !dir.exists() {
+        if !dir.exists() || dir.is_symlink() {
             continue;
         }
         let dir = dir.canonicalize().map_err(|_| Error::Denied)?;
@@ -363,6 +380,30 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
         if total <= limit {
             break;
         }
+        // Exclude fenced, opening and interrupted stores. Keep the grant
+        // lock as well as the index lock until deletion has completed.
+        let _writer = if managed {
+            let marker = dir.join(".shared-writer.lock");
+            if !marker.is_file()
+                || marker.is_symlink()
+                || ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+                    dir.join(format!("index-v1.sqlite{suffix}"))
+                        .try_exists()
+                        .unwrap_or(true)
+                })
+            {
+                continue;
+            }
+            let Ok(lock) = fs::OpenOptions::new().read(true).write(true).open(marker) else {
+                continue;
+            };
+            if lock.try_lock().is_err() || !lock.metadata().is_ok_and(|m| m.len() == 1) {
+                continue;
+            }
+            Some(lock)
+        } else {
+            None
+        };
         // Probe only idle victims under pressure. Release the read-only
         // connection before removal on Windows.
         let recognized = Connection::open_with_flags(
@@ -373,8 +414,10 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
             db.query_row(
                 "SELECT user_version FROM pragma_user_version, metadata
                  WHERE typeof(revision)='integer' AND typeof(workspace)='text'
-                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
-                [],
+                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')
+                 AND (?1=0 OR (workspace LIKE '[\"shared-v1\",%'
+                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_facts_v1')))",
+                [managed],
                 |row| row.get::<_, i64>(0),
             )
         });
@@ -397,7 +440,7 @@ pub fn trim_caches(dirs: &[std::path::PathBuf], limit: u64) -> Result<u64> {
         }
         total -= bytes;
     }
-    if total > limit {
+    if !managed && total > limit {
         Err(Error::BudgetExceeded)
     } else {
         Ok(total)

@@ -51,7 +51,7 @@ hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", tag = "v0.1.4
 |索引|可选 `sqlite` 的 MemoryHost::indexed 绑定独立的 Index。通过 HostServices::submit 交付整文件事实，保存、改名、删除和 rescan 在提交成功后发布 revision。Edge.target 可使用目标文件 URI 触发传递失效。符号 ID 关系需要语言仓另提交对应文件依赖。|
 |符号|ReadSnapshot::symbols 提供分页召回。MemoryHost::workspace_symbols 会从当前会话结果中隐藏存在未保存更改的文件，语言仓合并覆盖后再判断是否完整。订阅事件和回收见 [host 测试](tests/host.rs)。|
 |调度|通过 Worker::new 显式创建单个工作线程，所有语言共享预算。任务响应 Cancellation，take_rescan 返回积压或抢占标记。HotCache::insert_with 先预留再构建，reclaim 清掉缓存持有的引用。Budget 的 in_use、peak、denials 只计租约。|
-|磁盘配额|每项目默认 100,000,000 字节 SQLite 主库页。宿主将专用缓存目录集合和 GLOBAL_BYTES 传入 trim_caches，按修改时间回收未加锁的旧索引，默认全局目标 1 GB。活动库、未知格式和源码不可作为清理目标。|
+|磁盘空间|Desktop 使用 `Runtime::open_managed(scope, root, budget, dir, min_free_bytes)`。末项为所在卷保留空间，按实际需要增长，无固定项目额度。宿主在后台调用 `index::trim_idle_caches(&registered, GLOBAL_BYTES)`，默认 1 GB 仅为闲置回收目标，返回剩余字节。仅传应用登记的专用缓存目录。|
 |标准客户端|可选 `cli` 的 [protocol::serve](src/protocol.rs) 按 describe 声明能力，映射七个标准操作。hover 使用 detail 纯文本，缺失时使用 name。实验性 hyper/candidates 需双端协商，serve_with_routes 可额外注入静态路由查询。结果由 Desktop 聚合。|
 |终端客户端|[cli::run_with_index](src/cli.rs) 接受已授权的根、已绑定句柄和宿主索引函数。Core 自带二进制只演示夹具，不解释实际工程。|
 

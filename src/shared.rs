@@ -222,9 +222,43 @@ impl Runtime {
         dir: &std::path::Path,
         disk_bytes: u64,
     ) -> Result<Self> {
+        Self::open_store(
+            scope,
+            root,
+            budget,
+            dir,
+            crate::index::store::Policy::Bounded(disk_bytes),
+        )
+    }
+    /// Open a growable private database. The host supplies the free-space
+    /// floor on the cache volume, not a maximum project size.
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn open_managed(
+        scope: &str,
+        root: &str,
+        budget: Arc<Budget>,
+        dir: &std::path::Path,
+        min_free_bytes: u64,
+    ) -> Result<Self> {
+        Self::open_store(
+            scope,
+            root,
+            budget,
+            dir,
+            crate::index::store::Policy::Managed(min_free_bytes),
+        )
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn open_store(
+        scope: &str,
+        root: &str,
+        budget: Arc<Budget>,
+        dir: &std::path::Path,
+        policy: crate::index::store::Policy,
+    ) -> Result<Self> {
         let rt = Self::new(scope, root, budget)?;
         let mut state = rt.state.lock().unwrap();
-        match Store::open(dir, scope, root, &rt.budget, disk_bytes) {
+        match Store::open(dir, scope, root, &rt.budget, policy) {
             Ok(store) => state.store = Some(store),
             Err(e @ (Error::Invalid | Error::Unavailable)) => state.disabled = Some(e),
             Err(e) => return Err(e),

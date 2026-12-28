@@ -1,62 +1,50 @@
-"""Only in the disposable CI checkout. No changes to production pins or source."""
+"""Apply a Core-only experiment to disposable CI checkouts."""
 from pathlib import Path
+import os
+assert os.environ.get('GITHUB_ACTIONS')=='true'
 assert Path("target/rust/tests/manifest.rs").exists()
 def patch(path, old, new):
     p = Path(path)
     body = p.read_text(encoding="utf8")
     assert body.count(old)==1, (path, old)
     p.write_text(body.replace(old,new), encoding="utf8")
+def append(path, data):
+    with open(path,'a',encoding='utf8') as f:
+        f.write('\n'+data+'\n')
 pin = '6b9d646ab812585ccf73ab273484b62bfbf13b39'
 url = 'https://github.com/Hok1/hyper-lsp-core'
 patch('target/rust/Cargo.toml',f'git = "{url}", rev = "{pin}"','path = "../.."')
 patch('target/rust/Cargo.lock',f'source = "git+{url}?rev={pin}#{pin}"\n','')
-patch('src/host.rs','pub trait HostServices: Send + Sync {','''pub trait HostServices: Send + Sync {
-    fn visit_definition_inputs(&self, _q:&crate::Request, _id:&crate::shared::Analysis,
-        _c:&Cancellation, _visit:&mut dyn FnMut(&str)->Result<()>) -> Result<bool> {
-        Ok(false)
-    }
-''')
-patch('src/shared.rs','pub trait WorkspaceFiles: Send + Sync {','''pub trait WorkspaceFiles: Send + Sync {
-    fn trusted_epoch(&self) -> Option<u64> { None }
-    fn definition_inputs(&self, _q:&crate::Request, _id:&Analysis) -> Option<(u64,Arc<[String]>)> { None }
-''')
-patch('src/shared.rs','impl HostServices for BoundFiles {','''impl HostServices for BoundFiles {
-    fn visit_definition_inputs(&self, q:&crate::Request, id:&Analysis, c:&Cancellation,
-        visit:&mut dyn FnMut(&str)->Result<()>) -> Result<bool> {
-        if q.operation != crate::Operation::Definition || q.contract!="H1" { return Ok(false) }
-        if q.workspace_id!=self.session.rt.scope || q.session_id!=self.session.id { return Err(Error::Denied) }
-        let check=|| {
-            self.check(&q.session_id)?;
-            let state=self.session.rt.state.lock().unwrap();
-            self.validate(&state,c)?;
-            if q.revision!=self.revision {return Err(Error::Stale)}
-            if !state.analyzers.get(&id.provider).is_some_and(|a|a.id==*id) {return Err(Error::Denied)}
-            Ok(())
-        };
-        check()?;
-        let Some(epoch)=self.files.trusted_epoch() else {check()?; return Ok(false)};
-        let Some((bound,paths))=self.files.definition_inputs(q,id) else {check()?; return Ok(false)};
-        let valid=|| {
-            if epoch!=bound || self.files.trusted_epoch()!=Some(epoch) {return Err(Error::Stale)}
-            check()
-        };
-        valid()?;
-        if paths.is_empty() || paths.windows(2).any(|p|p[0]>=p[1]) ||
-            !q.document.as_ref().is_some_and(|d|paths.binary_search(&d.uri).is_ok()) {return Err(Error::Invalid)}
-        for u in paths.iter() {
-            valid()?;
-            self.session.rt.host.check(u)?;
-            visit(u)?;
-        }
-        valid()?;
-        Ok(true)
-    }
-''')
-# Keep the real provider's accept(), Cargo traversal, parsing, semantic query and delivery.
-patch('target/rust/src/core.rs','            h.visit_files(&r.session_id, r.revision, c, &mut accept)?;', '''            let scoped=if let Some(conn)=&self.shared && completion.is_none() {
-                h.visit_definition_inputs(r,&conn.spec,c,&mut accept)?
-            } else {false};
-            if !scoped { h.visit_files(&r.session_id,r.revision,c,&mut accept)?; }''')
+s='src/shared.rs'
+db='src/index/store.rs'
+root=Path('target/project/examples/epoch')
+patch(s,"struct State {","struct State {\n    projection:Weak<()>,")
+patch(s,"pub trait WorkspaceFiles: Send + Sync {","pub trait WorkspaceFiles: Send + Sync {\n    fn trusted_epoch(&self)->Option<u64>{None}")
+patch(s,"struct BoundFiles {","struct BoundFiles {\n    epoch:Option<u64>,")
+patch(s,"host: Arc::new(BoundFiles {","host: Arc::new(BoundFiles {\n                epoch:files.trusted_epoch(),")
+patch(s,"|| !self.files.current()", "|| !self.files.current() || self.files.trusted_epoch()!=self.epoch")
+append(s,(root/'coverage.inc').read_text(encoding='utf8'))
+append(db,(root/'store.inc').read_text(encoding='utf8'))
+patch(db,'tx.execute("DELETE FROM shared_facts_v1", [])?;', '''tx.execute("DELETE FROM shared_facts_v1", [])?;
+        tx.execute_batch("DROP TABLE IF EXISTS candidate_lookup; DROP TABLE IF EXISTS candidate_doc;")?;''')
+r='target/rust/src/core.rs'
+patch(r,"pub struct RustProvider {","""pub struct RustProvider {
+    pub experiment: Option<(hyper_lsp_core::shared::Coverage,hyper_lsp_core::shared::Analysis,String,Arc<std::sync::atomic::AtomicUsize>)>,""")
+patch(r,'        shared: None,','        shared: None, experiment: None,')
+patch(r,'            h.visit_files(&r.session_id, r.revision, c, &mut accept)?;', '''            let mut used=false;
+            if let (Some(conn),Some((proof,analysis,key,count)))=(&self.shared,&self.experiment)
+                && completion.is_none() && r.operation==Operation::Definition && r.session_id=="a"
+                && conn.spec==*analysis && let Some(d)=&r.document && d.version==1
+            {
+                let paths=proof.candidates(r.revision,c,std::slice::from_ref(key))?;
+                if paths.binary_search(&d.uri).is_ok(){
+                    for path in paths {
+                        count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+                        accept(&path)?;
+                    }
+                    used=true;
+                }
+            }
+            if !used { h.visit_files(&r.session_id,r.revision,c,&mut accept)?; }''')
 Path('target/rust/tests/proof.rs.in').write_text(Path('tools/bench-rust/proof.rs').read_text(encoding='utf8'),encoding='utf8')
-with Path('target/rust/tests/manifest.rs').open('a',encoding='utf8') as f:
-    f.write('\nmod proof { include!("proof.rs.in"); }\n')
+append('target/rust/tests/manifest.rs','mod proof { include!("proof.rs.in"); }')

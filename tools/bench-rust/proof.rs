@@ -6,8 +6,8 @@ use hyper_lsp_core::shared::{Analysis, Session};
 use std::{
     collections::BTreeSet,
     sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering::SeqCst},
+        Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
     time::Instant,
 };
@@ -16,7 +16,7 @@ use std::{
 struct Trace {
     visits: usize,
     entries: usize,
-    issued: usize,
+
     reads: Vec<String>,
     bytes: usize,
 }
@@ -29,33 +29,16 @@ struct Proof {
 struct Host {
     all: Inventory,
     epoch: AtomicU64,
-    calibrated: OnceLock<Proof>,
+
     trusted: bool,
     trace: Mutex<Trace>,
 }
 impl WorkspaceFiles for Host {
     fn current(&self) -> bool {
-        self.epoch.load(SeqCst) == 1
+        self.trusted || self.epoch.load(SeqCst) == 1
     }
     fn trusted_epoch(&self) -> Option<u64> {
         self.trusted.then(|| self.epoch.load(SeqCst))
-    }
-    fn definition_inputs(&self, q: &Request, id: &Analysis) -> Option<(u64, Arc<[String]>)> {
-        let p = self.calibrated.get()?;
-        if p.revision != q.revision
-            || q.workspace_id != "w"
-            || q.session_id != "a"
-            || p.id != *id
-            || q.operation != Operation::Definition
-            || !q
-                .document
-                .as_ref()
-                .is_some_and(|d| d.version == 1 && p.paths.binary_search(&d.uri).is_ok())
-        {
-            return None;
-        }
-        self.trace.lock().unwrap().issued += p.paths.len();
-        Some((p.epoch, p.paths.clone()))
     }
     fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
         self.trace.lock().unwrap().visits += 1;
@@ -194,13 +177,13 @@ impl Host {
                 }
             }
         }
-        // Negative control files are generated in a separate, non-member directory.
-        // Do not use a guessed module set if another target or path is present.
-        if all
-            .iter()
-            .any(|u| !keep.contains(u) && !u.starts_with(&format!("{ROOT}unrelated/")))
-        {
-            return None;
+        // Reject undeclared files within any member or top-level entry.
+        // Synthetic non-member directories contain only isolated *.rs leaves.
+        for u in all.difference(&keep) {
+            let (folder, leaf) = u.strip_prefix(ROOT)?.split_once('/')?;
+            if packages.contains_key(folder) || leaf.contains('/') || !leaf.ends_with(".rs") {
+                return None;
+            }
         }
         if !self.current()
             || self.trusted_epoch() != Some(epoch)
@@ -250,32 +233,54 @@ fn paired() {
             let host = Arc::new(Host {
                 all,
                 epoch: AtomicU64::new(1),
-                calibrated: OnceLock::new(),
+
                 trusted: case != "legacy",
                 trace: Mutex::default(),
             });
+            let dir = std::env::temp_dir()
+                .join(format!("core-proof-{}-{case}-{count}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
             let budget = Arc::new(Budget::new(32 << 20));
-            let rt = Runtime::new("w", ROOT, budget.clone()).unwrap();
+            let rt = Runtime::open_managed("w", ROOT, budget.clone(), &dir, 3 << 30).unwrap();
             let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
             let s = rt.session("a").unwrap();
             let c = Cancellation::default();
+            let (mut p, h) = rust
+                .bind_with_files(s.clone(), host.clone(), 2 << 20)
+                .unwrap();
             let now = Instant::now();
+            let issued = Arc::new(AtomicUsize::new(0));
             if let Some(proof) = host.project(&s, rust.analysis(), &c) {
-                assert!(host.calibrated.set(proof).is_ok())
+                let key = format!("{}:{}", proof.id.provider, ROOT);
+                let coverage = s
+                    .cover(host.clone(), &c, |_, uri| {
+                        if proof
+                            .paths
+                            .binary_search_by(|s| s.as_str().cmp(uri))
+                            .is_ok()
+                        {
+                            Ok(vec![key.clone()])
+                        } else {
+                            Ok(vec![])
+                        }
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(proof.revision, s.revision());
+                assert_eq!(Some(proof.epoch), host.trusted_epoch());
+                p.experiment = Some((coverage, proof.id, key, issued.clone()));
             }
             let calibration = host.take();
             let trusted = matches!(case, "ready" | "growth");
-            assert_eq!(host.calibrated.get().is_some(), trusted);
+            assert_eq!(p.experiment.is_some(), trusted);
             println!(
-                "CALIBRATION {case} unrelated={count} entries={} reads={} bytes={} us={}",
+                "CALIBRATION {case} unrelated={count} visits={} entries={} reads={} bytes={} us={}",
+                calibration.visits,
                 calibration.entries,
                 calibration.reads.len(),
                 calibration.bytes,
                 now.elapsed().as_micros()
             );
-            let (p, h) = rust
-                .bind_with_files(s.clone(), host.clone(), 2 << 20)
-                .unwrap();
             let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
             for round in 0..2 {
                 let before = rust.parses();
@@ -283,11 +288,12 @@ fn paired() {
                 let page = collect(&p, &h, &q, &c);
                 let us = start.elapsed().as_micros();
                 let trace = host.take();
+                let projected = issued.swap(0, SeqCst);
                 println!(
                     "PROBE {case} unrelated={count} round={round} full_visits={} entries={} issued={} reads={} bytes={} parses={} status={:?} complete={} direct={} us={us} peak_lease={}",
                     trace.visits,
                     trace.entries,
-                    trace.issued,
+                    projected,
                     trace.reads.len(),
                     trace.bytes,
                     rust.parses() - before,
@@ -298,7 +304,7 @@ fn paired() {
                 );
                 assert_eq!(trace.visits, usize::from(!trusted));
                 assert_eq!(trace.entries, if trusted { 0 } else { count + related });
-                assert_eq!(trace.issued, if trusted { related } else { 0 });
+                assert_eq!(projected, if trusted { related } else { 0 });
                 assert!(trace.reads.iter().all(|u| !u.contains("/unrelated/")));
                 if case == "missing" {
                     assert_eq!(page.status, Status::Partial);
@@ -319,13 +325,22 @@ fn paired() {
             let cancelled = Cancellation::default();
             cancelled.cancel();
             assert_eq!(collect(&p, &h, &q, &cancelled).status, Status::Cancelled);
+            let pre_cancel = host.take();
+            assert_eq!(pre_cancel.entries, 0);
+            assert_eq!(issued.load(SeqCst), 0);
+            println!(
+                "CANCEL {case} pre_cancel_reads={} bytes={}",
+                pre_cancel.reads.len(),
+                pre_cancel.bytes
+            );
             host.epoch.store(2, SeqCst);
             let rejected = collect(&p, &h, &q, &c);
             assert!(!rejected.complete && rejected.items.is_empty());
             let blocked = host.take();
-            assert!(blocked.reads.is_empty() && blocked.entries == 0 && blocked.issued == 0);
+            assert!(blocked.reads.is_empty() && blocked.entries == 0 && issued.load(SeqCst) == 0);
             drop((p, h, s, rust, rt));
             assert_eq!(budget.in_use(), 0);
+            std::fs::remove_dir_all(dir).unwrap();
             println!(
                 "BLOCKED {case} unrelated={count} stale={:?} cancelled=true reads=0 exit=0",
                 rejected.status

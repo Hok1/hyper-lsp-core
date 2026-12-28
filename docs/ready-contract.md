@@ -46,3 +46,4 @@ WorkspaceFiles::trusted_epoch 默认返回 None。旧宿主不必实现任何新
 绑定已观察到一次失效后，即使宿主再次报告有效也不得复活。Core 会话版本、草稿、授权撤销检查仍独立生效，缓存写入权限没有改变。宿主需要把外部变化同步到 Core 正常保存、删除、失效事件。若要复用先前校准的结果，还必须证明派生键完整并验证同一绑定、分析器版本和配置。跨请求或跨重启的游标不得依赖文档版本相同。
 
 复跑 `cargo test --offline --locked --test manifest`。该组只验证宿主信号与绑定生命周期。Windows 通知在实际监听层另验。
+WorkspaceFiles 的 read 或 visit 主动报告 Stale 也会使该绑定永久过期。查询调用方自己的 visitor 中止不影响其他请求。current 和 trusted_epoch 可能在遍历回调中触发，必须可重入且不能等待遍历正在占用的锁。

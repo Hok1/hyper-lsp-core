@@ -1014,7 +1014,7 @@ impl BoundFiles {
             let lease = state.reserve(&rt.budget, analyzer.bytes)?;
             (analyzer, lease)
         };
-        let text = self.files.read(uri)?;
+        let text = self.observe(self.files.read(uri))?;
         self.check(&self.session.id)?;
         let source_lease = self.reserve(text.len())?;
         let snapshot = crate::Snapshot {
@@ -1153,6 +1153,12 @@ impl BoundFiles {
             facts,
         })
     }
+    fn observe<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(Error::Stale)) {
+            self.stale.store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    }
     fn check(&self, id: &str) -> Result<()> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         if self.session.id != id || self.revision == u64::MAX {
@@ -1235,7 +1241,7 @@ impl HostServices for BoundFiles {
         let snapshot = if draft {
             self.session.read(session, uri)?
         } else {
-            let read = self.files.read(uri);
+            let read = self.observe(self.files.read(uri));
             self.validate(&rt.state.lock().unwrap(), c)?;
             self.check(session)?;
             let text = read?;
@@ -1329,7 +1335,7 @@ impl HostServices for BoundFiles {
         self.check(id)?;
         let snap = match self.session.read(id, uri) {
             Err(Error::Missing) => crate::Snapshot {
-                text: self.files.read(uri)?,
+                text: self.observe(self.files.read(uri))?,
                 version: 1,
                 revision: self.revision,
             },
@@ -1359,13 +1365,16 @@ impl HostServices for BoundFiles {
         resident.sort_unstable();
         let mut resident = resident.iter().peekable();
         let mut previous = String::new();
+        let caller_stale = std::cell::Cell::new(false);
         let mut emit = |uri: &str| {
             check()?;
             self.session.rt.host.check(uri)?;
-            f(uri)?;
+            let result = f(uri);
+            caller_stale.set(matches!(result, Err(Error::Stale)));
+            result?;
             check()
         };
-        self.files.visit(c, &mut |uri| {
+        let traversal = self.files.visit(c, &mut |uri| {
             if uri <= previous.as_str() {
                 return Err(Error::Invalid);
             }
@@ -1378,7 +1387,14 @@ impl HostServices for BoundFiles {
                 resident.next();
             }
             emit(uri)
-        })?;
+        });
+        // A visitor may abort an individual query with Stale even when
+        // the manifest itself is still valid.
+        if caller_stale.get() {
+            traversal?;
+        } else {
+            self.observe(traversal)?;
+        }
         for uri in resident {
             emit(uri)?;
         }

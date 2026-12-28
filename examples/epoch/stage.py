@@ -86,3 +86,14 @@ replace(t,'impl WorkspaceFiles for Inputs {','''impl WorkspaceFiles for Inputs {
     fn confirmed_digest(&self,uri:&str)->Result<Option<[u8;32]>>{Ok(self.stamps.lock().unwrap().get(uri).copied())}''')
 replace(t,'                assert_eq!(page.status, Status::Ok);','''                if tag=="references" && mode=="wrong" {break;}
                 assert_eq!(page.status, Status::Ok);''')
+replace(j,'impl HostServices for Attached {','''impl HostServices for Attached {
+    fn prepare_candidates(&self,s:&str,id:&hyper_lsp_core::shared::Analysis,c:&Cancellation)->Result<Option<hyper_lsp_core::shared::CandidateScope>>{
+        self.active()?;
+        self.host.prepare_candidates(s,id,c)
+    }
+    fn visit_candidates(&self,scope:&hyper_lsp_core::shared::CandidateScope,q:hyper_lsp_core::shared::CandidateQuery<'_>,c:&Cancellation,f:&mut dyn FnMut(&str)->Result<()>)->Result<bool>{
+        self.active()?;
+        let answer=self.host.visit_candidates(scope,q,c,f)?;
+        self.active()?;
+        Ok(answer)
+    }''')

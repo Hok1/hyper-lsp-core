@@ -595,6 +595,44 @@ fn abrupt_exit_after_committed_write_leaves_cache_untrusted() {
 }
 
 #[test]
+fn managed_growth_exceeds_old_project_cap_and_reopens_without_extraction() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(8_000_000));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let p = key("java");
+    let c = Cancellation::default();
+    for pass in 0..2 {
+        let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, 100_000_000).unwrap();
+        let n = calls.clone();
+        rt.install(p.clone(), 550_000, move |_, _, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![7; 524_288])
+        })
+        .unwrap();
+        let s = rt.session("build").unwrap();
+        for batch in 0..25 {
+            let names: Vec<_> = (0..8).map(|i| format!("{ROOT}{batch}-{i}")).collect();
+            let uris: Vec<_> = names.iter().map(String::as_str).collect();
+            rt.apply(&uris.iter().map(|u| save(u, "a")).collect::<Vec<_>>())
+                .unwrap();
+            let revision = s.revision();
+            let views: Vec<_> = uris.iter().map(|u| s.view(&p, u).unwrap()).collect();
+            let results = rt.facts_batch(&views, &c).unwrap();
+            assert_eq!(results.len(), 8);
+            assert!(results.iter().all(|f| f.as_slice().len() == 524_288));
+            drop((results, views));
+            rt.release_saved(&s, revision, &uris, &c).unwrap();
+        }
+        let stats = rt.cache_stats().unwrap();
+        println!("managed pass={pass} stats={stats:?} peak={}", budget.peak());
+        assert!(stats.database_bytes > 100_000_000);
+        assert_eq!(stats.hits, pass * 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 200);
+    }
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
 fn release_saved_batches_reuse_sqlite_in_one_runtime_and_after_restart() {
     let dir = CacheDir::new();
     let calls = Arc::new(AtomicUsize::new(0));

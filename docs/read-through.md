@@ -59,3 +59,66 @@ Run cargo test --locked --offline -j1 --test manifest joint_ -- --nocapture on W
 After a successful SQLite lookup, a nonresident `read_with_facts` may retain the verified opaque payload and charged key in the same evictable slots as memory-only sessions. It never retains the source. The next joint read reauthorizes through the host and hashes the current text before checking that slot. A memory hit does not increment SQLite `CacheStats.hits`. This counter describes actual database reads. Cold misses, repairs and failed writes do not admit a payload. The facts-only path remains one-shot.
 
 The existing shared budget and eviction rules apply. Hot entries can raise working set while active. Release caller references promptly. Explicit invalidation, edits, session replacement and grant revocation still require the host lifecycle described above. A memory answer does not certify disk integrity or persistence. Use `facts_batch` for durable accounting.
+
+## Persistent lookup without fill
+
+For an authorized scan that can parse a cheaper projection on a miss, forward
+`HostServices::read_cached_facts(session, analysis, uri, cancel)` through every
+host decorator, including its normal active-session check. The default returns
+`Error::Unavailable`. On Windows with SQLite, use a handle from
+`Session::handle_with_files` with the registered analysis.
+
+```rust
+let pair = h.read_cached_facts(session, analysis, uri, cancel)?;
+if pair.snapshot.revision != request.revision {
+    return Err(Error::Stale);
+}
+let answer = match &pair.facts {
+    Some(row) => decode(row.as_slice())?,
+    None => parse_projection(&pair.snapshot.text, cancel)?,
+};
+// Recheck cancellation and delivery authority after semantic work.
+```
+
+Keep the pair alive while using the text. Budget parser scratch and retained
+results separately. A saved file requires a fresh manifest read, even when
+resident. A conflicting resident base is stale. A private overlay returns its
+own text with no persisted facts. No extractor runs and no row is admitted or
+written. A miss, an invalid payload or insufficient spare payload budget gives
+no facts. This never proves the document has no declarations. An error yields
+no usable snapshot. Unavailable can also mean failed I/O. A fallback must
+still enforce the same manifest, grant, revision and cancellation checks.
+
+## Background indexing and first use
+
+Opening a Runtime does not enumerate or build a project. A host can bind one
+Runtime per authorized worktree and grant, share the global Budget, install
+providers and reserve a dedicated indexing Session. Check `cache_stats()`
+for an active store. A disabled store can have a successful open and return
+stats with zero `reserved_bytes` and a `last_error`. Never
+label live-only analysis as persisted.
+
+1. Enumerate the authorized saved inventory and account for provider inputs
+   and project configuration separately. Never submit editor overlays as Saved.
+2. Schedule small groups outside the UI and dispatch locks. Confirm current
+   content and authorization, apply Saved inputs, capture
+   `let batch_revision = session.revision();` before creating fresh views, then
+   call `facts_batch` on 1–32 distinct saved URIs per provider. On pressure
+   retry smaller groups. On cancellation or stale authority discard progress
+   for the obsolete generation. Never count a failed transaction as indexed.
+3. Drop batch results and views. Release only idle saved sources with
+   `release_saved(&session, batch_revision, uris, cancel)`. Never refresh the
+   expected revision to force a release. Reconfirm inputs on Stale and keep host
+   source leases until release succeeds. Success advances revisions.
+   Rebind handles and restart stale pages. Coalesce parallel edits
+   and yield to interactive work between groups. Keep in-use sources intact.
+4. Publish planned, confirmed, failed and pending counts for one generation.
+   Mark ready only after matching all required inputs and revalidating the
+   inventory, configuration and grant. A watcher alone cannot prove coverage.
+   Persisted hits still require current digests. Invalidate dependent facts,
+   process removals and renames, and retry changed inputs before declaring ready.
+5. On close cancel and drain workers, then drop handles, sessions and Runtime.
+   On revocation fence delivery immediately and call `try_revoke`. Never reuse
+   the retired grant. Measure cold indexing through verified readiness, first
+   navigation after readiness, repeated navigation and reopening separately.
+   Do not insert a hidden warm-up query.

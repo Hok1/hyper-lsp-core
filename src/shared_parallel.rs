@@ -56,13 +56,15 @@ impl Session {
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let resolve = |view: &View| {
+            // Claims can outlive their helper thread. A retry on the caller
+            // must never wait for one of those claims to be published.
+            ACTIVE.set(true);
+            let _lane = Lane;
             let mut digest = None;
             self.resolve(view, cancel, Some(&mut digest))
                 .map(|data| (data, digest))
         };
         let run = || {
-            ACTIVE.set(true);
-            let _lane = Lane;
             while !failed.load(Ordering::Acquire) && !cancel.cancelled() {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(view) = views.get(i) else { break };

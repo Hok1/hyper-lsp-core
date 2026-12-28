@@ -67,3 +67,4 @@ replace(t,'drop((p,h,session));','''if mode!="baseline" {
     }
     drop((p,h,session));''')
 replace(t,'assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);','if mode=="baseline"{assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);}')
+append(t, inc("pair"))

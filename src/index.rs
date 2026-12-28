@@ -22,9 +22,9 @@ fn current(tx: &Transaction) -> Result<u64> {
 impl Index {
     /// Use a host-owned per-workspace cache directory outside the source tree.
     pub fn open(dir: &Path, workspace: &str) -> Result<Self> {
-        Self::open_inner(dir, workspace, false)
+        Self::open_inner(dir, workspace, false, Self::lock_directory(dir)?)
     }
-    fn open_inner(dir: &Path, workspace: &str, shared_facts: bool) -> Result<Self> {
+    fn lock_directory(dir: &Path) -> Result<std::fs::File> {
         std::fs::create_dir_all(dir).map_err(|_| Error::Unavailable)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -34,6 +34,14 @@ impl Index {
             .open(dir.join(".hyper-v1.lock"))
             .map_err(|_| Error::Unavailable)?;
         lock.try_lock_shared().map_err(|_| Error::Conflict)?;
+        Ok(lock)
+    }
+    fn open_inner(
+        dir: &Path,
+        workspace: &str,
+        shared_facts: bool,
+        lock: std::fs::File,
+    ) -> Result<Self> {
         let mut db = Connection::open(dir.join("index-v1.sqlite"))?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if !matches!(version, 0 | 1) {

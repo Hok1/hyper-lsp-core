@@ -100,6 +100,9 @@ impl Store {
             .open(marker)
             .map_err(|_| Error::Unavailable)?;
         exclusive.try_lock().map_err(|_| Error::Conflict)?;
+        // A maintenance reader may already hold the directory exclusively.
+        // Resolve contention before changing the durable grant marker.
+        let directory_lock = Index::lock_directory(dir)?;
         let clean = exclusive.metadata().map_err(|_| Error::Denied)?.len() == 1;
         // A hot rollback journal can make even the read-only schema probe
         // require recovery. Do not turn a fenced grant into a memory fallback.
@@ -150,7 +153,7 @@ impl Store {
             .set_len(0)
             .and_then(|()| exclusive.sync_all())
             .map_err(|_| Error::Denied)?;
-        let mut index = Index::open_inner(dir, &identity, true)?;
+        let mut index = Index::open_inner(dir, &identity, true, directory_lock)?;
         // Leave headroom for a rollback journal. No persistent WAL or mapping.
         index.0.execute_batch(&format!(
             "PRAGMA journal_mode=DELETE; PRAGMA mmap_size=0;

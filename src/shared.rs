@@ -604,6 +604,20 @@ impl Session {
     /// or invalidate before retrying. Never count a rejected group as indexed.
     #[cfg(all(windows, feature = "sqlite"))]
     pub fn facts_batch(&self, views: &[View], cancel: &Cancellation) -> Result<Vec<Arc<Facts>>> {
+        self.facts_batch_parallel(views, cancel, 1)
+    }
+
+    /// Prepare saved views with at most workers lanes including the calling thread.
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn facts_batch_parallel(
+        &self,
+        views: &[View],
+        cancel: &Cancellation,
+        workers: usize,
+    ) -> Result<Vec<Arc<Facts>>> {
+        if workers == 0 {
+            return Err(Error::Invalid);
+        }
         if views.is_empty() || views.len() > 32 {
             return Err(Error::Invalid);
         }

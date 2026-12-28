@@ -948,3 +948,57 @@ fn rebind_fences_attachment_inventory_cancellation_and_saved_mutation() {
     rt.revoke();
     assert!(h.rebind_candidates("s", &fresh, &c).is_err());
 }
+
+#[test]
+fn rebind_reclaims_draft_leases_and_rejects_intervening_projection_writes() {
+    let dir = CacheDir::new();
+    let pool = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
+    let id = key("rust");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    s.facts(&s.view(&id, X).unwrap(), &c).unwrap();
+    let files = Arc::new(Inventory {
+        tail: false,
+        epoch: 1.into(),
+        visits: 0.into(),
+    });
+    let base = s
+        .handle_with_files(files.clone())
+        .prepare_candidates("s", &id, &c)
+        .unwrap()
+        .unwrap();
+    rt.apply(&[Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: X.into(),
+            version: 2,
+        },
+        text: "new".into(),
+    }])
+    .unwrap();
+    let h = s.handle_with_files(files);
+    let before = pool.in_use();
+    let pressure = pool.reserve(2_000_000 - before).unwrap();
+    assert!(matches!(
+        h.rebind_candidates("s", &base, &c),
+        Err(Error::BudgetExceeded)
+    ));
+    drop(pressure);
+    let p = h.rebind_candidates("s", &base, &c).unwrap().unwrap();
+    assert!(pool.in_use() > before);
+    drop(p);
+    assert_eq!(pool.in_use(), before);
+    s.facts(&s.view(&id, Y).unwrap(), &c).unwrap();
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+    assert!(matches!(
+        h.rebind_candidates("s", &base, &c),
+        Err(Error::Stale)
+    ));
+}

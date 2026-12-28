@@ -3,7 +3,7 @@ use hyper_lsp_core::*;
 use serde_json::{Value, json};
 use std::io::Write;
 
-struct Symbols(Item);
+struct Symbols(Item, std::sync::atomic::AtomicUsize);
 impl LanguageProvider for Symbols {
     fn describe(&self) -> Description {
         Description {
@@ -16,6 +16,16 @@ impl LanguageProvider for Symbols {
     }
     fn query(&self, _: &Handle, r: &Request, _: &Cancellation, send: &mut dyn FnMut(Page)) {
         assert_eq!(r.limit, Some(200));
+        if r.query.as_deref() == Some("cycle") {
+            let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A broken adapter must fail deterministically rather than hang CI.
+            let mut page = r.page(Status::Ok, vec![]);
+            if n < 12 {
+                page.next_cursor = Some(["a", "b", "c"][n % 3].into());
+            }
+            send(page);
+            return;
+        }
         let start = r.cursor.as_deref().unwrap_or("0").parse::<usize>().unwrap();
         let end = (start + 200).min(3201);
         let items = (start..end)
@@ -46,7 +56,7 @@ fn request(query: &str) -> Value {
     }
     let mut out = Vec::new();
     protocol::serve(
-        &Symbols(fake.targets[0].clone()),
+        &Symbols(fake.targets[0].clone(), 0.into()),
         &h,
         "S1",
         input.as_slice(),
@@ -81,4 +91,11 @@ fn standard_symbols_include_the_seventeenth_page_in_one_utf8_frame() {
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row["name"], format!("第{i}项😀\n\""));
     }
+}
+
+#[test]
+fn a_three_cursor_loop_is_an_error_not_a_successful_prefix() {
+    let out = request("cycle");
+    assert_eq!(out["error"]["code"], -32603);
+    assert!(out.get("result").is_none());
 }

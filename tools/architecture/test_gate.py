@@ -1,0 +1,65 @@
+"""Executable contract tests, no language runtime or private source required."""
+from copy import deepcopy
+import unittest
+from gate import verify, lint, check_specs
+
+def control():
+    return dict(stage="ready", language="java", inventory=12509,
+        required=["origin","tail"], reads=["origin","tail","tail"], source_bytes=731,
+        hashed=["origin","tail"], parsed=[], loaded=["tail"], hits=1,
+        visited=[], enumerations=0, changed=[], candidates=["tail"], trusted=True,
+        revision=3, delivered_revision=3, status="Ok", complete=True,
+        rows=["tail#1"], cursor=None, elapsed_us=131, private_ws_bytes=123456)
+
+class Architecture(unittest.TestCase):
+    def test_sparse_ready_and_control(self):
+        for lang in ["java","rust","web"]:
+            for phase in ["ready","repeat","reopened"]:
+                row=dict(control(), language=lang,stage=phase)
+                verify(row,["tail#1"])
+                for key in ["visited","reads","hashed","loaded","parsed","candidates"]:
+                    with self.subTest(key=key,language=lang),self.assertRaises(ValueError):
+                        verify(dict(row,**{key:row[key]+["unrelated"]}),["tail#1"])
+                for fault in [dict(enumerations=1),dict(parsed=["tail"]),dict(rows=[]),
+                        dict(complete=False),dict(cursor="more"),dict(trusted=False),
+                        dict(delivered_revision=2),dict(source_bytes=-1),dict(hits=0)]:
+                    with self.assertRaises(ValueError):
+                        verify(dict(row,**fault),["tail#1"])
+    def test_warm_full_walk_is_not_ready(self):
+        # Reproduce the shape of 52204985222; IDs are synthetic, not a trace.
+        row=control()
+        paths=[str(i) for i in range(12509)]
+        row.update(reads=paths+paths[:7],hits=11992,parsed=[],loaded=paths[:11992])
+        with self.assertRaises(ValueError):
+            verify(row,["tail#1"])
+    def test_denied_interrupted_and_uncertain(self):
+        for status in ["Denied","Cancelled","Stale"]:
+            row=dict(control(),stage="rejected",status=status,complete=False,rows=[],
+                reads=[],source_bytes=0,hashed=[],loaded=[],hits=0,candidates=[])
+            verify(row,[])
+            for fault in [dict(rows=["tail#1"]),dict(cursor="old"),dict(complete=True)]:
+                with self.assertRaises(ValueError):
+                    verify(dict(row,**fault),[])
+        for reason in ["overflow","lost","restart","root","reauthorized"]:
+            row=dict(control(),stage="uncertain",reason=reason,trusted=False,complete=False,status="Partial")
+            verify(row,["tail#1"])
+            with self.assertRaises(ValueError):
+                verify(dict(row,status="Ok",complete=True),["tail#1"])
+    def test_incremental(self):
+        for event in ["same_length","add","rename","delete","draft"]:
+            row=dict(control(),stage="incremental",reason=event,changed=["edit"],reads=["edit","tail"],
+                     parsed=["edit"],hashed=["edit","tail"])
+            verify(row,["tail#1"])
+            with self.assertRaises(ValueError):
+                verify(dict(row,parsed=["tail"]),["tail#1"])
+    def test_injected_spec_and_typed_lint(self):
+        with self.assertRaises(ValueError):
+            check_specs([dict(rule="unreviewed",unit="B")])
+        finding={"reason":"compiler-message","message":{"code":{"code":"clippy::disallowed_methods"},
+                 "spans":[{"is_primary":True,"file_name":"src/query.rs"}]}}
+        with self.assertRaises(ValueError):
+            lint([finding],{})
+        self.assertFalse(lint([finding],{"src/query.rs":["clippy::disallowed_methods"]}))
+
+if __name__=="__main__":
+    unittest.main()

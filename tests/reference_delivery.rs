@@ -557,3 +557,32 @@ fn collect_rechecks_guarded_dependencies() {
         dependency_cases(Operation::Implementation, manifest, true);
     }
 }
+
+#[test]
+fn cancelled_before_delivery_reads_no_source() {
+    for operation in [
+        Operation::Definition,
+        Operation::References,
+        Operation::Implementation,
+    ] {
+        let (rt, session, mut r) = setup(operation);
+        rt.apply(&[Change::Deleted { uri: SOURCE.into() }]).unwrap();
+        r.revision = session.revision();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let h = session.handle_with_files(Arc::new(TargetFiles(move |_: &str| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })));
+        let c = Cancellation::default();
+        c.cancel();
+        let provider = conformance::fixture_host().0;
+        for page in [
+            collect(&provider, &h, &r, &c),
+            Delivery::begin(&h, &r, &c).finish(r.page(Status::Ok, items(0, 1))),
+        ] {
+            assert_eq!(page.status, Status::Cancelled);
+            assert!(!page.complete && page.items.is_empty() && page.next_cursor.is_none());
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+}

@@ -68,7 +68,7 @@ pub(crate) fn extra()->&'static std::sync::Mutex<Vec<String>>{
 }
 """)
 replace(sh,'let mut unit = crate::java::from_tree(&tree, text);','''let mut unit = crate::java::from_tree(&tree, text);
-            if std::env::var("PAIR").unwrap()!="split"{
+            if out.wants_candidate_keys() && std::env::var("PAIR").unwrap()!="split"{
                 out.candidate_keys(&inline_keys(&unit)?)?;
             }''')
 replace(j,'impl JavaProvider {','''impl JavaProvider {
@@ -79,7 +79,7 @@ replace(j,'impl JavaProvider {','''impl JavaProvider {
     }''')
 replace(t,'    let open = || {','''    let started=Instant::now();
     let before=files.reads.load(Relaxed);
-    let lanes=match std::env::var("PAIR").unwrap().as_str(){"two"=>2,"four"=>4,_=>1};
+    let lanes=match std::env::var("PAIR").unwrap().as_str(){"two"=>2,"four"=>4,"eight"=>8,_=>1};
     let open = || {''')
 replace(t,'text: files.read(u).unwrap(),','''text: {
                     let src=files.read(u).unwrap();

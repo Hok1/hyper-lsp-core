@@ -27,11 +27,13 @@ impl Store {
     }
     pub(crate) fn query_projection(&mut self,keys:&[String],c:&Cancellation)->Result<Vec<String>> {
         let mut out=std::collections::BTreeSet::new();
-        let mut stmt=self.index.0.prepare_cached("SELECT uri FROM candidate_lookup AS k CROSS JOIN candidate_doc AS d ON d.id=k.id WHERE k.k=?")?;
+        let split=std::env::var("PAIR").unwrap()=="split";
+        let max:i64=if split {0}else{self.index.0.query_row("SELECT max(id)/32 FROM candidate_doc",[],|r|r.get(0))?};
+        let mut stmt=self.index.0.prepare_cached(if split {"SELECT uri FROM candidate_lookup AS k CROSS JOIN candidate_doc AS d ON d.id=k.id WHERE k.k=?1 AND ?2=0"}else{"SELECT uri FROM candidate_lookup AS k CROSS JOIN candidate_doc AS d ON d.id=k.id WHERE k.k=?1 AND k.segment=?2"})?;
         for k in keys {
-            for uri in stmt.query_map([k],|r|r.get::<_,String>(0))? {
+            for segment in 0..=max {for uri in stmt.query_map(params![k,segment],|r|r.get::<_,String>(0))? {
                 if c.cancelled(){return Err(Error::Cancelled)}
-                out.insert(uri?);
+                out.insert(uri?);}
             }
         }
         Ok(out.into_iter().collect())

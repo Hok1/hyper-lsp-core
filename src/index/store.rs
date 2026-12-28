@@ -461,7 +461,7 @@ impl Store {
                 tx.execute_batch("CREATE TABLE IF NOT EXISTS candidate_doc(
                     id INTEGER PRIMARY KEY, uri TEXT NOT NULL,provider TEXT NOT NULL, UNIQUE(uri,provider));
                     CREATE TABLE IF NOT EXISTS candidate_lookup(
-                    k TEXT NOT NULL,id INTEGER NOT NULL,PRIMARY KEY(k,id)) WITHOUT ROWID;
+                    segment INTEGER NOT NULL,k TEXT NOT NULL,id INTEGER NOT NULL,PRIMARY KEY(segment,k,id)) WITHOUT ROWID;
                     CREATE INDEX IF NOT EXISTS by_doc ON candidate_lookup(id);
                     CREATE TRIGGER IF NOT EXISTS expire_before_write BEFORE INSERT ON shared_facts_v1 BEGIN
                     DELETE FROM candidate_lookup WHERE id=(SELECT id FROM candidate_doc WHERE uri=NEW.uri AND provider=NEW.provider);
@@ -489,7 +489,7 @@ impl Store {
                     tx.prepare_cached("INSERT INTO candidate_doc(uri,provider) VALUES(?,?)")?
                         .execute(params![uri, id.provider])?;
                     let doc = tx.last_insert_rowid();
-                    let mut key=tx.prepare_cached("INSERT INTO candidate_lookup(k,id) VALUES(?,?) ON CONFLICT(k,id) DO NOTHING")?;
+                    let mut key=tx.prepare_cached("INSERT INTO candidate_lookup(segment,k,id) VALUES(?2/32,?1,?2) ON CONFLICT(segment,k,id) DO NOTHING")?;
                     for k in keys {
                         if cancel.cancelled() {
                             return Err(Error::Cancelled);

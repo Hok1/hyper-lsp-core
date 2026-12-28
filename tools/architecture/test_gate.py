@@ -108,4 +108,7 @@ class Architecture(unittest.TestCase):
         self.assertFalse(lint([finding],{"src/query.rs":["clippy::disallowed_methods"]}))
 
 if __name__=="__main__":
+    # TEST ONLY. Directly inject an illegal full-manifest visit into a ready sparse query.
+    verify(dict(control(),visited=["unrelated"]),["tail#1"])
     unittest.main()
+# TEST-ONLY

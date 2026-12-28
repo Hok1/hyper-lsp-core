@@ -652,12 +652,7 @@ impl Session {
         // Clear only our own claims, still under the publication lock. Even
         // failed preparation must wake waiters without touching newer slots.
         for &(i, _) in &staged {
-            let view = &views[i];
-            if let Some(cell) = state.slots.get_mut(&view.key)
-                && Weak::ptr_eq(&Arc::downgrade(&cell.identity), &view.slot)
-            {
-                cell.owner = None;
-            }
+            state.release_batch_claim(&views[i]);
         }
         self.rt.ready.notify_all();
         prepared?;

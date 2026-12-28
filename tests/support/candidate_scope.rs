@@ -329,3 +329,55 @@ fn released_scope_rechecks_verified_content_and_never_trusts_legacy_manifest() {
     rt.invalidate(&id, &[X]).unwrap();
     assert_eq!(hits(&h, &scope), Err(Error::Stale));
 }
+
+#[test]
+fn missing_or_mutated_key_cannot_exclude_a_target() {
+    for damage in [
+        "DELETE FROM candidate_lookup WHERE k='R/m'",
+        "UPDATE candidate_lookup SET k='R/x' WHERE k='R/m'",
+    ] {
+        let dir = CacheDir::new();
+        let rt = dir.open();
+        let id = key("refs");
+        rt.install_elastic(id.clone(), |_, text, _, out| {
+            out.candidate_keys(&[text.into()])?;
+            out.append(b"row")
+        })
+        .unwrap();
+        rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+        let s = rt.session("s").unwrap();
+        let c = Cancellation::default();
+        s.facts_batch(&[s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()], &c)
+            .unwrap();
+        let h = s.handle_with_files(Arc::new(Inventory {
+            epoch: 1.into(),
+            visits: 0.into(),
+        }));
+        let old = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
+        let keys = ["R/m".into()];
+        let q = CandidateQuery {
+            session: "s",
+            revision: h.revision(),
+            analysis: &id,
+            proven_keys: Some(&keys),
+        };
+        rusqlite::Connection::open(dir.0.join("index-v1.sqlite"))
+            .unwrap()
+            .execute_batch(damage)
+            .unwrap();
+        let fresh = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
+        let mut paths = vec![];
+        assert!(
+            h.visit_candidates(&fresh, q, &c, &mut |u| {
+                paths.push(u.to_owned());
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(paths, [Y]);
+        assert_eq!(
+            h.visit_candidates(&old, q, &c, &mut |_| panic!("expired projection")),
+            Err(Error::Stale)
+        );
+    }
+}

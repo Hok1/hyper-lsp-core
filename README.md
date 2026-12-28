@@ -23,6 +23,14 @@ cargo run --offline --locked --features cli -- --stdio
 
 示例返回 W1/S1 的第 7 版中 Api.java 的 run，UTF-16 区间为第 0 行 [21,24)。query 接受 H1 请求文件或包含 request 的整份夹具。index 只报告夹具清单。进程不会加载指定工程或运行工程代码。stdio 使用 Content-Length 帧，支持初始化、全文档同步、定义、取消和停机。didSave 等待宿主提供已确认内容。标准客户端只接收 exact 位置。
 
+### 标准 LSP 多页响应
+
+标准 stdio 逐页读取 H1，单页仍为 1–200 项。无需客户端提供部分结果令牌。标准位置和符号数组仅返回 Exact 项，按原顺序合成一个带字节长度的响应。Hover 仍只返回唯一 Exact 项。实验扩展和嵌入式 H1 保持原有分页语义。
+
+适配器使用 64 KiB 编码缓冲。数组超过缓冲时仅暂存标准位置或符号 JSON，不暂存源文件、详情和请求正文。Windows 在宿主的可信用户临时目录独占新建文件，写入前设置受保护的空 DACL，关闭即删除。磁盘开销随编码结果增大。此缓冲不包括语言提取、单个 H1 页、单条记录、游标或客户端资源。请确保临时目录安全可写并有足够空间。
+
+发出帧头前遇到取消、版本失效、查询错误、循环游标或暂存失败会丢弃整份结果并返回错误。发帧后必须完成该帧，传输失败会中止连接。Provider 必须按稳定快照推进游标并响应取消。测试命令为 `cargo test --offline --locked --features cli --test stdio_pages`。
+
 ## 嵌入
 
 0.1.4 新增 [Session::facts_batch 有界事务批写](docs/shared-facts.md)。0.1.3 新增 [Runtime::release_saved 分批释放已保存源码](docs/shared-facts.md)。0.1.2 改进[跨工作区回收及全局磁盘清点](docs/resource-candidate.md)。

@@ -148,6 +148,29 @@ fn connect(
     p.release(h, Some(session), "disconnect");
     result
 }
+// Brent's cycle check keeps one checkpoint, independent of page count.
+// A provider must advance deterministically for the same snapshot and cursor.
+#[derive(Default)]
+struct Cursors {
+    checkpoint: Option<String>,
+    span: usize,
+    remaining: usize,
+}
+impl Cursors {
+    fn advance(&mut self, previous: Option<&str>, next: &str) -> bool {
+        if next.is_empty() || Some(next) == previous || self.checkpoint.as_deref() == Some(next) {
+            return false;
+        }
+        if self.remaining == 0 {
+            self.checkpoint = Some(next.to_owned());
+            self.span = self.span.saturating_mul(2).max(1);
+            self.remaining = self.span;
+        }
+        self.remaining -= 1;
+        true
+    }
+}
+
 fn dispatch(
     p: &dyn LanguageProvider,
     h: &Handle,
@@ -262,18 +285,27 @@ fn dispatch(
                     let mut array = page_buffer::Array::new();
                     let mut hover = None;
                     let mut multiple = false;
+                    let mut cursors = Cursors::default();
                     let staging = (-32603, "cannot stage response");
                     {
                         use serde::ser::{SerializeSeq, Serializer};
-                        let mut encoder = serde_json::Serializer::new(array.writer());
+                        let mut encoder = serde_json::Serializer::new(&mut array);
                         let mut rows = encoder.serialize_seq(None).map_err(|_| staging)?;
                         loop {
+                            if token.cancelled() {
+                                return Err((-32800, "cancelled"));
+                            }
                             let page = collect(p, h, &request, &token);
                             match page.status {
                                 Status::Stale => return Err((-32801, "content modified")),
                                 Status::Cancelled => return Err((-32800, "cancelled")),
                                 Status::Ok | Status::Partial => {}
                                 _ => return Err((-32603, "query failed")),
+                            }
+                            if let Some(next) = page.next_cursor.as_deref()
+                                && !cursors.advance(request.cursor.as_deref(), next)
+                            {
+                                return Err((-32603, "invalid pagination cursor"));
                             }
                             for item in page.items {
                                 if token.cancelled() {

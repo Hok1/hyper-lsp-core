@@ -14,7 +14,7 @@ impl LanguageProvider for Symbols {
     fn attach(&self, _: &str, _: Value, _: usize) -> Result<Handle> {
         unreachable!()
     }
-    fn query(&self, _: &Handle, r: &Request, _: &Cancellation, send: &mut dyn FnMut(Page)) {
+    fn query(&self, h: &Handle, r: &Request, c: &Cancellation, send: &mut dyn FnMut(Page)) {
         assert_eq!(r.limit, Some(200));
         if r.query.as_deref() == Some("cycle") {
             let n = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -27,6 +27,36 @@ impl LanguageProvider for Symbols {
             return;
         }
         let start = r.cursor.as_deref().unwrap_or("0").parse::<usize>().unwrap();
+        if r.query.as_deref() == Some("short") {
+            send(r.page(Status::Ok, vec![self.0.clone()]));
+            return;
+        }
+        if start == 3200 {
+            match r.query.as_deref() {
+                Some("cancel") => c.cancel(),
+                Some("changed") => {
+                    h.apply(&[Change::Saved {
+                        uri: self.0.uri.clone(),
+                        text: "updated".into(),
+                    }])
+                    .unwrap();
+                }
+                Some("error") => {
+                    send(r.page(Status::Error, vec![]));
+                    return;
+                }
+                #[cfg(windows)]
+                Some("private") => {
+                    let files = std::fs::read_dir(std::env::temp_dir())
+                        .unwrap()
+                        .map(|f| f.unwrap().path())
+                        .collect::<Vec<_>>();
+                    assert_eq!(files.len(), 1);
+                    assert!(std::fs::File::open(&files[0]).is_err());
+                }
+                _ => {}
+            }
+        }
         let end = (start + 200).min(3201);
         let items = (start..end)
             .map(|i| Item {
@@ -98,4 +128,44 @@ fn a_three_cursor_loop_is_an_error_not_a_successful_prefix() {
     let out = request("cycle");
     assert_eq!(out["error"]["code"], -32603);
     assert!(out.get("result").is_none());
+}
+
+#[test]
+fn a_late_failure_never_publishes_earlier_pages() {
+    for (query, code) in [("cancel", -32800), ("changed", -32801), ("error", -32603)] {
+        let out = request(query);
+        assert_eq!(out["error"]["code"], code, "{query}");
+        assert!(out.get("result").is_none());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn isolated_staging() {
+    use std::{env, fs, process::Command};
+    // Only a child changes TEMP. No global mutation in a parallel test process.
+    if let Ok(mode) = env::var("HYPER_TEST_STAGING") {
+        if mode == "missing" {
+            assert_eq!(request("short")["result"].as_array().unwrap().len(), 1);
+            assert_eq!(request("all")["error"]["code"], -32603);
+        } else {
+            assert_eq!(request("private")["result"].as_array().unwrap().len(), 3201);
+            a_late_failure_never_publishes_earlier_pages();
+            assert_eq!(fs::read_dir(env::temp_dir()).unwrap().count(), 0);
+        }
+        return;
+    }
+    let dir = env::temp_dir().join(format!("stdio-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (mode, path) in [("missing", dir.join("absent")), ("private", dir.clone())] {
+        let result = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "isolated_staging", "--nocapture"])
+            .env("HYPER_TEST_STAGING", mode)
+            .env("TMP", &path)
+            .env("TEMP", &path)
+            .status()
+            .unwrap();
+        assert!(result.success(), "{mode}");
+    }
+    fs::remove_dir(dir).unwrap();
 }

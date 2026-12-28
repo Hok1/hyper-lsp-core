@@ -2,46 +2,50 @@
 //! start earlier: Content-Length and even success are unknown until the end.
 use std::{
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::Path,
 };
 
 const BUFFER: usize = 64 * 1024;
 
-#[derive(Default)]
-struct Spill(Option<File>);
-
-impl Write for Spill {
+// No flushing Drop: a rejected response must not create a temporary file.
+pub(super) struct Array {
+    buffer: Vec<u8>,
+    file: Option<File>,
+}
+impl Write for Array {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.is_none() {
-            self.0 = Some(scratch()?);
+        if bytes.len() > BUFFER - self.buffer.len() {
+            self.flush()?;
+            if bytes.len() > BUFFER {
+                return self.file.as_mut().unwrap().write(bytes);
+            }
         }
-        self.0.as_mut().unwrap().write(bytes)
+        self.buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(f) = &mut self.0 {
-            f.flush()?;
+        if self.file.is_none() {
+            self.file = Some(scratch()?);
         }
+        self.file.as_mut().unwrap().write_all(&self.buffer)?;
+        self.buffer.clear();
         Ok(())
     }
 }
 
-pub(super) struct Array(BufWriter<Spill>);
 impl Array {
     pub(super) fn new() -> Self {
-        Self(BufWriter::with_capacity(BUFFER, Spill::default()))
-    }
-    pub(super) fn writer(&mut self) -> &mut impl Write {
-        &mut self.0
+        Self {
+            buffer: Vec::with_capacity(BUFFER),
+            file: None,
+        }
     }
     pub(super) fn finish(self) -> io::Result<Body> {
-        // into_parts does not flush. Small results never touch the filesystem.
-        let (sink, tail) = self.0.into_parts();
-        let tail = tail.map_err(|_| io::Error::other("response writer failed"))?;
-        let Some(mut file) = sink.0 else {
-            return Ok(Body::Inline(tail));
+        let Some(mut file) = self.file else {
+            return Ok(Body::Inline(self.buffer));
         };
-        file.write_all(&tail)?;
+        file.write_all(&self.buffer)?;
         // Surface deferred allocation / disk-full errors before any frame bytes.
         file.sync_data()?;
         let len = file.stream_position()?;

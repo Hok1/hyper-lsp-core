@@ -787,3 +787,97 @@ fn early_projection_rejects_drafts_and_interrupted_publication() {
         }
     }
 }
+
+// Negative control for the legacy SDK.
+trait BeforeRebind {
+    fn rebind_candidates(
+        &self,
+        session: &str,
+        previous: &CandidateScope,
+        c: &Cancellation,
+    ) -> Result<Option<CandidateScope>>;
+}
+impl BeforeRebind for Handle {
+    fn rebind_candidates(
+        &self,
+        _: &str,
+        _: &CandidateScope,
+        _: &Cancellation,
+    ) -> Result<Option<CandidateScope>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn edit_rebind_keeps_only_saved_proof_and_includes_every_current_overlay() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("rust");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let b = rt.session("b").unwrap();
+    let c = Cancellation::default();
+    let views = [X, Y].map(|u| s.view(&id, u).unwrap());
+    s.facts_batch(&views, &c).unwrap();
+    let files = Arc::new(Inventory {
+        tail: false,
+        epoch: 1.into(),
+        visits: 0.into(),
+    });
+    let bind = || s.handle_with_files(files.clone());
+    let old = bind();
+    let base = old.prepare_candidates("s", &id, &c).unwrap().unwrap();
+    let keys = ["R/m".to_string()];
+    let run = |h: &Handle, p: &CandidateScope| {
+        let q = CandidateQuery {
+            session: "s",
+            revision: h.revision(),
+            analysis: &id,
+            proven_keys: Some(&keys),
+        };
+        let mut hits = vec![];
+        assert!(h.visit_candidates(p, q, &c, &mut |u| {
+            hits.push(u.to_owned());
+            Ok(())
+        })?);
+        hits.sort();
+        Ok::<_, Error>(hits)
+    };
+    assert_eq!(run(&old, &base).unwrap(), [Y]);
+    const Z: &str = "file:///fixture/z";
+    let edit = |uri: &str, version| Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: uri.into(),
+            version,
+        },
+        text: "new module".into(),
+    };
+    rt.apply(&[edit(X, 2), edit(Y, 2), edit(Z, 1)]).unwrap();
+    let h = bind();
+    assert_eq!(run(&old, &base), Err(Error::Stale));
+    assert_eq!(run(&h, &base), Err(Error::Stale));
+    let next = h
+        .rebind_candidates("s", &base, &c)
+        .unwrap()
+        .expect("reuse saved proof across edit");
+    assert_eq!(run(&h, &next).unwrap(), [X, Y, Z]);
+    assert_eq!(&*h.read("s", Z).unwrap().text, "new module");
+    assert!(b.read("b", Z).is_err());
+    assert!(matches!(s.facts(&views[0], &c), Err(Error::Stale)));
+    rt.apply(&[X, Y, Z].map(|u| Change::Close {
+        session: "s".into(),
+        uri: u.into(),
+    }))
+    .unwrap();
+    let clean = bind();
+    let restored = clean.rebind_candidates("s", &next, &c).unwrap().unwrap();
+    assert_eq!(run(&clean, &restored).unwrap(), [Y]);
+    assert_eq!(files.visits.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+}

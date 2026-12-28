@@ -324,6 +324,27 @@ impl Store {
         Ok(Some(payload))
     }
 
+    // Probe only. Do not evict the interactive working set for a scan.
+    pub(crate) fn probe(
+        &mut self,
+        budget: &Budget,
+        id: &Analysis,
+        uri: &str,
+        source: &[u8; 32],
+    ) -> Result<Option<(Vec<u8>, Lease)>> {
+        let Some(len) = self.payload_len(id, uri, source)? else {
+            self.stats.misses += 1;
+            return Ok(None);
+        };
+        let bytes = len
+            .checked_add(std::mem::size_of::<crate::shared::Facts>())
+            .ok_or(Error::BudgetExceeded)?;
+        let Ok(lease) = budget.reserve_spare(bytes) else {
+            return Ok(None);
+        };
+        Ok(self.load(id, uri, source, len).map(|data| (data, lease)))
+    }
+
     pub(crate) fn load(
         &mut self,
         id: &Analysis,

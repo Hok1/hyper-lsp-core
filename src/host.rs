@@ -183,6 +183,17 @@ pub trait HostServices: Send + Sync {
     fn progress(&self, _done: u64, _total: u64) {}
     fn log(&self, _message: &str) {}
     fn list(&self) -> Vec<String>;
+    /// One authorized read and an optional verified persistent hit. Never extract
+    /// or publish on a miss. Older hosts may not offer this optimization.
+    fn read_cached_facts(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _uri: &str,
+        _cancel: &Cancellation,
+    ) -> Result<crate::shared::CachedSnapshot> {
+        Err(Error::Unavailable)
+    }
     /// Optional joint read. Never synthesize this from two independent reads.
     fn read_with_facts(
         &self,

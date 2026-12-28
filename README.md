@@ -12,7 +12,7 @@ Java、Web、Rust 与宿主应在集成时统一锁定同一个 Core Git 提交�
 
 Windows x64 启用 sqlite 后，可调用 `session.facts_batch_parallel(&views, &cancel, workers)`。沿用 `facts_batch` 对 1–32 个已保存且 URI 互异的 View 的校验，结果与输入同序。仅准备阶段可并行，写入仍复核权限、版本和取消状态，共用一次 FULL 事务。旧入口等同于传 1，传 0 返回 Invalid。线程数包含调用线程，实际不超过批内文件数。
 
-每个额外线程启动前向共享 Budget 预留 2 MiB 栈，直到 join 后归还。余量不足时减少线程，必要时串行。只有遇到预算拒绝且没有其他错误时，归还栈后才串行重试尚未成功的行一次。提取回调应可重试、响应取消、不递归等待；并行准备期间嵌套批写返回 Conflict。预算统计包含显式租约，整进程内存需单独测量。可运行 `cargo test --offline --locked --all-features -j1 --test persisted_facts parallel_batch -- --nocapture`。
+每个额外线程启动前向共享 Budget 预留 2 MiB 栈，直到 join 后归还。余量不足时减少线程，必要时串行。只有遇到预算拒绝且没有其他错误时，归还栈后才释放首个失败行及其后续各行的临时结果，按输入顺序串行重试这段一次。提取回调应可重试、响应取消、不递归等待；并行准备期间嵌套批写返回 Conflict。预算统计包含显式租约，整进程内存需单独测量。可运行 `cargo test --offline --locked --all-features -j1 --test persisted_facts parallel_batch -- --nocapture`。
 
 ## 本地运行
 

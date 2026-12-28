@@ -82,8 +82,8 @@
     "scope": "Session::facts_batch_parallel",
     "unit": "lanes and reserved bytes",
     "basis": "Bounded parallel preparation with Rust default-sized helper stacks",
-    "effect": "Only retry pressure failures serially once stacks have returned",
-    "boundary": "saved_rows_overlap_and_publish_in_input_order",
+    "effect": "Retry the suffix starting at the first pressure failure after releasing stacks and later results",
+    "boundary": "pressure_releases_later_successes_before_retrying_in_input_order",
     "path": "src/shared_parallel.rs",
     "statement": ".all(|s| !matches!(s.get(), Some(Err(e)) if *e != Error::BudgetExceeded));"
   }

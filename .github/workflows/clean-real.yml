@@ -1,4 +1,4 @@
-name: Rust SQLite guarded read ABBA
+name: Rust SQLite first definition ABBA
 on:
   push:
     branches: [bench/sql-single-read-abba]
@@ -52,11 +52,12 @@ jobs:
           patch('Cargo.toml',f'git = "https://github.com/Hok1/hyper-lsp-core", rev = "{rev}"','path = "../.."')
           patch('Cargo.lock',f'source = "git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}"\n','')
 
-          patch('measure.rs','phase=="equal" || mode=="reopen"','phase=="equal"')
-
+          patch('measure.rs','if phase=="equal"||name!="save" {','if name!="save" || phase!="def" {continue;} if phase=="equal"||name!="save" {')
+          patch('measure.rs','for n in 0..if mode=="seed"{1}else if phase=="equal" || mode=="reopen"{2}else{21}{','for n in 0..1{')
+          patch('measure.rs','if phase=="signature" || phase=="dot" || name=="project"','if phase=="def"')
           patch('measure.rs','rt.revoke();let denied','if std::env::var("VARIANT").unwrap()=="final"{rt.revoke();let denied')
           patch('measure.rs','!denied.complete);','!denied.complete);}')
-          patch('measure.rs','assert_eq!(a.hits-b.hits,223);','assert_eq!(a.hits-b.hits,if n>0{0}else{223});')
+          patch('measure.rs','assert_eq!(a.hits-b.hits,223);','assert_eq!(a.hits-b.hits,223);assert_eq!(a.writes-b.writes,0);')
           patch('measure.rs','println!("fences {mode} ok");','println!("fences {mode} ok");')
           patch('measure.rs','println!("fences {mode} ok");\n }','println!("fences {mode} ok");\n } let before=budget.in_use();drop(s);let idle=budget.in_use();let reserved=rt.cache_stats().unwrap_or_default().reserved_bytes;assert_eq!(idle,reserved);drop((rust,rt));assert_eq!(budget.in_use(),0);println!("RELEASE active={before} idle={idle} exit=0");')
       - working-directory: target/app
@@ -76,7 +77,8 @@ jobs:
             if (!$exe){throw 'missing test executable'}
             Copy-Item $exe "$key.exe"
           }
-          foreach ($case in 'seed','base','hot','hot','base','base','hot','hot','base','final') {
+          $sequence=@('seed') + (@('base','hot','hot','base') * 6) + @('final')
+          foreach ($case in $sequence) {
             $env:PHASE=if($case -eq 'seed'){'seed'}else{'reopen'}
             $env:VARIANT=$case
             $exe=if($case -in 'seed','base'){'.\base.exe'}else{'.\hot.exe'}
@@ -90,4 +92,8 @@ jobs:
             $proc.WaitForExit()
             Write-Output "WS $case $ws"
             if ($proc.ExitCode -or !$ws){throw 'invalid sample'}
+            if ($case -eq 'seed') {
+              python -I -c "import sqlite3; db=sqlite3.connect('file:target/warm-scope/index-v1.sqlite?mode=ro',uri=True); row=db.execute('SELECT count(*), sum(length(payload)<=8192), sum(length(payload)>8192), sum(length(payload)), max(length(payload)) FROM shared_facts_v1').fetchone(); print('ROW_SIZES total tiny large bytes max', row); assert row[0]==223; db.close()"
+              if ($LASTEXITCODE){throw 'payload distribution mismatch'}
+            }
           }

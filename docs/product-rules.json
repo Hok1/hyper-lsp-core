@@ -156,5 +156,15 @@
     "boundary": "proven_stream_keeps_all_455_targets_and_unprojected_holes",
     "path": "src/shared_candidates.rs",
     "statement": "let slot = match scope.segments.entry(doc / 32) {"
+  },
+  {
+    "rule": "atomic-projection-insert",
+    "scope": "SQLite fact, document, distinct key and integrity receipt",
+    "unit": "direct changes per INSERT",
+    "basis": "Require exactly one successful write for each intended row",
+    "effect": "Roll back the entire batch when any write is silently suppressed",
+    "boundary": "suppressed_key_insert_cannot_seal_an_incomplete_projection",
+    "path": "src/index/store.rs",
+    "statement": "if changes != 1 {"
   }
 ]

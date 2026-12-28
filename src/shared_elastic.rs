@@ -51,6 +51,10 @@ impl FactWriter<'_> {
             self.check()?;
             copy.push(k.clone());
         }
+        // SQLite BINARY text order equals UTF-8 byte order. Seal the input
+        // rather than assuming that whatever was written was complete.
+        copy.sort_unstable();
+        copy.dedup();
         **self.projection.as_mut().unwrap() = Some(Projection {
             keys: copy,
             _lease: lease,

@@ -88,11 +88,17 @@ impl BoundFiles {
             let source = if self.session.rt.host.has_overlay(session, uri) {
                 None
             } else {
-                match self.session.read(session, uri) {
-                    Ok(snapshot) => Some(source_digest(snapshot.text.as_bytes())?),
-                    Err(Error::Missing) => self.observe(self.files.confirmed_digest(uri))?,
-                    Err(e) => return Err(e),
+                let stamp = self.observe(self.files.confirmed_digest(uri))?;
+                if let Some(hash) = stamp {
+                    match self.session.read(session, uri) {
+                        Ok(snapshot) if source_digest(snapshot.text.as_bytes())? != hash => {
+                            return self.observe(Err(Error::Stale));
+                        }
+                        Ok(_) | Err(Error::Missing) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
+                stamp
             };
             let doc = match source {
                 Some(hash) => self.current_store(&scope, c, |store| {

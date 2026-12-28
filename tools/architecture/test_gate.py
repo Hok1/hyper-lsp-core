@@ -1,7 +1,7 @@
 """Executable contract tests, no language runtime or private source required."""
-from copy import deepcopy
+
 import unittest
-from gate import verify, lint, check_specs
+from gate import verify, lint, check_specs, run
 
 def control():
     return dict(stage="ready", language="java", inventory=12509,
@@ -52,7 +52,19 @@ class Architecture(unittest.TestCase):
             verify(row,["tail#1"])
             with self.assertRaises(ValueError):
                 verify(dict(row,parsed=["tail"]),["tail#1"])
+    def test_oracle_cannot_be_replaced_by_trace(self):
+        trace=dict(control(),case="tail")
+        run({"tail":control()},[trace])
+        for bad in [[],[trace,trace],[dict(trace,stage="uncertain")],
+                    [dict(trace,required=["other"],reads=["other"])]]:
+            with self.assertRaises((ValueError,KeyError)):
+                run({"tail":control()},bad)
+
     def test_injected_spec_and_typed_lint(self):
+        from check_rules import risky
+        for line in ["const MAX_ROWS: usize = 3200;", "if rows.len()>3200 {", "q.take(16)",
+                     "rx.recv_timeout(wait)", "name.ends_with(ext)", "Status::Partial", "std::env::var(key)"]:
+            self.assertTrue(risky([line]), line)
         with self.assertRaises(ValueError):
             check_specs([dict(rule="unreviewed",unit="B")])
         finding={"reason":"compiler-message","message":{"code":{"code":"clippy::disallowed_methods"},
@@ -63,3 +75,4 @@ class Architecture(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

@@ -1,0 +1,7 @@
+disallowed-methods = [
+    "std::fs::read", "std::fs::read_dir", "std::fs::read_to_string",
+    "std::fs::File::open", "std::fs::File::create", "std::fs::OpenOptions::open",
+    "std::path::Path::read_dir", "std::path::Path::exists",
+    "std::process::Command::new"
+]
+disallowed-types = ["rusqlite::Connection"]

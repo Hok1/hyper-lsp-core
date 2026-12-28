@@ -1,5 +1,14 @@
 //! A binding-local, positive selection accelerator. Never a semantic answer.
 use super::*;
+use std::sync::atomic::Ordering;
+
+// Both increments and reads are serialized by the runtime state lock.
+// Shared Analyzer instances are also held by extraction workers.
+impl Analyzer {
+    pub(super) fn committed(&self) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 pub struct CandidateScope {
     binding: Weak<()>,
@@ -33,7 +42,11 @@ impl BoundFiles {
         let state = self.session.rt.state.lock().unwrap();
         self.validate(&state, c)?;
         let store = state.store.as_ref().ok_or(Error::Stale)?;
-        if store.candidate_generation() != scope.generation {
+        if state.analyzers[&scope.analysis.provider]
+            .writes
+            .load(Ordering::Relaxed)
+            != scope.generation
+        {
             return Err(Error::Stale);
         }
         read(store)
@@ -67,7 +80,10 @@ impl BoundFiles {
             if !store.projections_available()? {
                 return Ok(None);
             }
-            (store.candidate_generation(), store.data_version()?)
+            (
+                state.analyzers[&id.provider].writes.load(Ordering::Relaxed),
+                store.data_version()?,
+            )
         };
         let budget = &self.session.rt.budget;
         let header = budget.reserve_spare(

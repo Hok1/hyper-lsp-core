@@ -41,6 +41,8 @@ type Pending = [u8; 32];
 pub use elastic::FactWriter;
 type Extract = dyn Fn(&str, &str, &Cancellation) -> Result<Vec<u8>> + Send + Sync;
 struct Analyzer {
+    #[cfg(all(windows, feature = "sqlite"))]
+    writes: std::sync::atomic::AtomicU64,
     id: Analysis,
     bytes: usize,
     extract: Extraction,
@@ -512,7 +514,13 @@ impl Runtime {
         state.slots.retain(|(p, _, _), _| p != &id.provider);
         let previous = state.analyzers.insert(
             id.provider.clone(),
-            Arc::new(Analyzer { id, bytes, extract }),
+            Arc::new(Analyzer {
+                id,
+                bytes,
+                extract,
+                #[cfg(all(windows, feature = "sqlite"))]
+                writes: 0.into(),
+            }),
         );
         drop(state);
         drop(previous);
@@ -702,6 +710,7 @@ impl Session {
                 return Err(e);
             }
             for (i, _) in staged {
+                state.analyzers[&views[i].key.0].committed();
                 let slot = state.slots.get_mut(&views[i].key).unwrap();
                 slot.memory_only = false;
                 slot.facts = Some(results[i].clone());
@@ -847,6 +856,8 @@ impl Session {
                 }
                 store.record(e);
                 state.slots.get_mut(&view.key).unwrap().memory_only = true;
+            } else {
+                analyzer.committed();
             }
         }
         state.slots.get_mut(&view.key).unwrap().facts = Some(facts.clone());
@@ -1146,13 +1157,12 @@ impl BoundFiles {
         if missed {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
-            if let Some(store) = state.store.as_mut()
-                && let Err(e) = store.save_rows([(id, uri, &source, data.as_slice(), None)], c)
-            {
-                if e == Error::Cancelled {
-                    return Err(e);
+            if let Some(store) = state.store.as_mut() {
+                match store.save_rows([(id, uri, &source, data.as_slice(), None)], c) {
+                    Ok(()) => analyzer.committed(),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(e) => store.record(e),
                 }
-                store.record(e);
             }
         }
         let facts = Arc::new(Facts {

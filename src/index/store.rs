@@ -524,9 +524,6 @@ impl Store {
 // Coverage is valid only while the same durable rows exist. Invalidations
 // advance the session revision; other writers can also replace a projected row.
 impl Store {
-    pub(crate) fn candidate_generation(&self) -> u64 {
-        self.stats.writes
-    }
     pub(crate) fn data_version(&self) -> Result<i64> {
         Ok(self
             .index

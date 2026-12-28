@@ -566,3 +566,51 @@ fn trusted_first_and_repeat_do_not_revisit_unrelated_inventory() {
         }
     }
 }
+
+#[test]
+fn another_producer_may_fill_cache_without_expiring_proven_rows() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("java");
+    let mapper = key("java-mybatis");
+    rt.install_elastic(id.clone(), |_, text, _, out| {
+        out.candidate_keys(&[text.into()])?;
+        out.append(b"unit")
+    })
+    .unwrap();
+    install(&rt, mapper.clone(), &Arc::new(AtomicUsize::new(0)));
+    rt.apply(&[save(X, "other"), save(Y, "R/m")]).unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    s.facts_batch(&[s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()], &c)
+        .unwrap();
+    let h = s.handle_with_files(Arc::new(Inventory {
+        tail: false,
+        epoch: 1.into(),
+        visits: 0.into(),
+    }));
+    let scope = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
+    let keys = ["R/m".into()];
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&keys),
+    };
+    let check = || {
+        let mut found = vec![];
+        assert!(h.visit_candidates(&scope, q, &c, &mut |uri| {
+            found.push(uri.to_owned());
+            Ok(())
+        })?);
+        assert_eq!(found, [Y]);
+        Ok::<_, Error>(())
+    };
+    check().unwrap();
+    s.facts(&s.view(&mapper, X).unwrap(), &c).unwrap();
+    check().expect("other producer single write");
+    s.facts_batch(&[s.view(&mapper, Y).unwrap()], &c).unwrap();
+    check().expect("other producer batch");
+    rt.invalidate(&id, &[X]).unwrap();
+    assert_eq!(check(), Err(Error::Stale));
+}

@@ -903,7 +903,7 @@ fn rebind_fences_attachment_inventory_cancellation_and_saved_mutation() {
                 uri: X.into(),
                 version,
             },
-            text: format!("module{version}"),
+            text: format!("module{version}").into(),
         }])
         .unwrap();
         let h = bind();

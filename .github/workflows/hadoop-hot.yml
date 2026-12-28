@@ -1,7 +1,7 @@
 name: Disposable Java method projection and full provider comparison
 on:
   push:
-    branches: [bench/epoch-sparse]
+    branches: [bench/epoch-layout]
 permissions:
   contents: read
 jobs:
@@ -58,7 +58,9 @@ jobs:
           if ($LASTEXITCODE){$events|ForEach-Object {($_|ConvertFrom-Json).message.rendered};exit 1}
           $exe=($events|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.executable -and $_.target.name -eq 'mixed'}).executable
           $failures=0
-          foreach ($variant in 'baseline','projected','holes') {
+          foreach ($variant in 'baseline','rowid','rowid-projected','projected') {
+            Write-Output "LAYOUT $variant"
+            $env:ROWID=[int]($variant.StartsWith("rowid"))
             $side='hadoop'
             $env:PAIR=$variant
             $env:CASE=$side

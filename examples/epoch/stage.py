@@ -41,7 +41,7 @@ replace(t,'impl WorkspaceFiles for Inputs {','''impl WorkspaceFiles for Inputs {
 replace(t,'            f(k)?;', '            VISITS.fetch_add(1,Relaxed); f(k)?;')
 replace(t,'Ok(std::fs::read_to_string(path).unwrap().into())','let text=std::fs::read_to_string(path).unwrap();BYTES.fetch_add(text.len(),Relaxed);Ok(text.into())')
 replace(t,'let (p, h) = attach();','''let mode=std::env::var("PAIR").unwrap();
-    if mode=="baseline"{GENERATION.store(0,Relaxed);}
+    if matches!(mode.as_str(),"baseline"|"rowid"){GENERATION.store(0,Relaxed);}
     let (mut p,h)=attach();''')
 replace(t,'    let request = |op:', '''    p.calibrate(session.clone(),files.clone(),&c,mode=="holes").unwrap();
     println!("CALIBRATED db={} budget={} visits={}",rt.cache_stats().unwrap().database_bytes,budget.peak(),VISITS.swap(0,Relaxed));
@@ -52,8 +52,8 @@ replace(t,'let reads = files.reads.load(Relaxed);','''let reads = files.reads.lo
         let old_hits=rt.cache_stats().unwrap().hits;''')
 replace(t,'let stats=rt.cache_stats().unwrap();','''let stats=rt.cache_stats().unwrap();
             println!("RADIUS {tag} visits={} bytes={} fact_hits={}",VISITS.load(Relaxed),BYTES.load(Relaxed),stats.hits-old_hits);
-            if mode!="baseline"{assert_eq!(VISITS.load(Relaxed),0);}''')
-replace(t,'drop((p,h,session));','''if mode!="baseline" {
+            if !matches!(mode.as_str(),"baseline"|"rowid"){assert_eq!(VISITS.load(Relaxed),0);}''')
+replace(t,'drop((p,h,session));','''if !matches!(mode.as_str(),"baseline"|"rowid") {
         let old=request("definition",&caller,caller_pos,h.revision());
         GENERATION.store(0,Relaxed);
         let stale=collect(&p,&h,&old,&c);
@@ -66,4 +66,14 @@ replace(t,'drop((p,h,session));','''if mode!="baseline" {
         println!("FENCE loss/regrant/revoke ok");
     }
     drop((p,h,session));''')
-replace(t,'assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);','if mode=="baseline"{assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);}')
+replace(t,'assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);','if matches!(mode.as_str(),"baseline"|"rowid"){assert_eq!(budget.in_use(),rt.cache_stats().unwrap().reserved_bytes);}')
+# Keep SQLite journal, page size, payload and all identity checks unchanged.
+start='''index.0.execute_batch(
+            "CREATE TABLE IF NOT EXISTS shared_facts_v1('''
+replace(db,start,'''let ddl=
+            "CREATE TABLE IF NOT EXISTS shared_facts_v1(''')
+replace(db,'''PRIMARY KEY(uri,provider)) WITHOUT ROWID;",
+        )?;''','''PRIMARY KEY(uri,provider)) WITHOUT ROWID;";
+        if std::env::var("ROWID").unwrap()=="1"{
+            index.0.execute_batch(&ddl.replace(" WITHOUT ROWID",""))?;
+        }else{index.0.execute_batch(ddl)?;}''')

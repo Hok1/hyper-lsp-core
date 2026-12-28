@@ -775,6 +775,7 @@ impl Session {
         snap.text.hash(&mut digest);
         #[cfg(all(windows, feature = "sqlite"))]
         let mut pending = None;
+        #[cfg(all(windows, feature = "sqlite"))]
         let mut projection = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(all(windows, feature = "sqlite"))]
@@ -799,14 +800,13 @@ impl Session {
                 }
                 pending = Some(source);
             }
-            analyzer.run(
-                &self.rt,
-                &view.key.1,
-                &snap.text,
-                cancel,
-                &mut lease,
-                stage.as_ref().map(|_| &mut projection),
-            )
+            // A foreground miss may be the only extraction before the
+            // background batch reuses this row. Collect the same projection.
+            #[cfg(all(windows, feature = "sqlite"))]
+            let sink = persistent.then_some(&mut projection);
+            #[cfg(not(all(windows, feature = "sqlite")))]
+            let sink = None;
+            analyzer.run(&self.rt, &view.key.1, &snap.text, cancel, &mut lease, sink)
         }));
 
         let mut state = self.rt.state.lock().unwrap();
@@ -848,7 +848,7 @@ impl Session {
                 view.key.1.as_str(),
                 &source,
                 facts.as_slice(),
-                None,
+                projection.as_ref().map(|p| p.keys.as_slice()),
             );
             if let Err(e) = store.save_rows([row], cancel) {
                 if e == Error::Cancelled {
@@ -1125,17 +1125,20 @@ impl BoundFiles {
         };
         let mut fingerprint = DefaultHasher::new();
         text.hash(&mut fingerprint);
-        let cached: Option<Vec<u8>> = {
+        #[cfg(all(windows, feature = "sqlite"))]
+        let mut projection = None;
+        let (cached, sink) = {
             #[cfg(all(windows, feature = "sqlite"))]
             {
                 let mut state = rt.state.lock().unwrap();
                 self.validate(&state, c)?;
-                state.load_facts(&rt.budget, &analyzer, uri, &source, &mut lease)?
+                let data = state.load_facts(&rt.budget, &analyzer, uri, &source, &mut lease)?;
+                (data, state.store.as_ref().map(|_| &mut projection))
             }
             #[cfg(not(all(windows, feature = "sqlite")))]
             {
                 self.validate(&rt.state.lock().unwrap(), c)?;
-                None
+                (None, None)
             }
         };
         #[cfg(all(windows, feature = "sqlite"))]
@@ -1143,7 +1146,7 @@ impl BoundFiles {
         let data = match cached {
             Some(data) => data,
             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyzer.run(rt, uri, text, c, &mut lease, None)
+                analyzer.run(rt, uri, text, c, &mut lease, sink)
             }))
             .map_err(|_| Error::Unavailable)??,
         };
@@ -1158,7 +1161,16 @@ impl BoundFiles {
             let mut state = rt.state.lock().unwrap();
             self.validate(&state, c)?;
             if let Some(store) = state.store.as_mut() {
-                match store.save_rows([(id, uri, &source, data.as_slice(), None)], c) {
+                match store.save_rows(
+                    [(
+                        id,
+                        uri,
+                        &source,
+                        data.as_slice(),
+                        projection.as_ref().map(|p| p.keys.as_slice()),
+                    )],
+                    c,
+                ) {
                     Ok(()) => analyzer.committed(),
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(e) => store.record(e),

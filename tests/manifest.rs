@@ -553,3 +553,64 @@ fn a_lost_manifest_does_not_revive_on_recalibration() {
     assert_eq!(files.1.load(SeqCst), 0);
     assert_eq!(new.read("s", "file:///w/x").unwrap().text.as_ref(), "saved");
 }
+
+#[test]
+fn trusted_epoch_is_optional_and_checked_on_both_sides_of_a_read() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+    struct Changing {
+        epoch: AtomicU64,
+        reads: AtomicUsize,
+    }
+    impl WorkspaceFiles for Changing {
+        fn trusted_epoch(&self) -> Option<u64> {
+            match self.epoch.load(SeqCst) {
+                0 => None,
+                n => Some(n),
+            }
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f("file:///w/x")
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, SeqCst);
+            self.epoch.fetch_add(1, SeqCst);
+            Ok("saved".into())
+        }
+    }
+    assert_eq!(Files.trusted_epoch(), None);
+    let files = Arc::new(Changing {
+        epoch: 1.into(),
+        reads: 0.into(),
+    });
+    let rt = Runtime::new("tree", "file:///w/", Arc::new(Budget::new(2_000_000))).unwrap();
+    let session = rt.session("s").unwrap();
+    let bind = || session.handle_with_files(files.clone());
+    let old = bind();
+    files.epoch.store(2, SeqCst);
+    assert!(matches!(old.read("s", "file:///w/x"), Err(Error::Stale)));
+    assert_eq!(files.reads.load(SeqCst), 0);
+    let changed = bind();
+    assert!(matches!(
+        changed.read("s", "file:///w/x"),
+        Err(Error::Stale)
+    ));
+    assert_eq!(files.reads.load(SeqCst), 1);
+    let lost = bind();
+    files.epoch.store(0, SeqCst);
+    assert_eq!(lost.revision(), u64::MAX);
+    let during_recovery = bind();
+    files.epoch.store(4, SeqCst);
+    assert_eq!(during_recovery.revision(), u64::MAX);
+    let fresh = bind();
+    let rev = fresh.revision();
+    let result = fresh.visit_files("s", rev, &Cancellation::default(), &mut |_| {
+        files.epoch.store(5, SeqCst);
+        Ok(())
+    });
+    assert_eq!(result, Err(Error::Stale));
+    let rebound = bind();
+    assert_eq!(rebound.revision(), session.revision());
+    rt.revoke();
+    assert!(rebound.read("s", "file:///w/x").is_err());
+    assert_eq!(files.reads.load(SeqCst), 1);
+}

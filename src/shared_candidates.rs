@@ -10,6 +10,11 @@ impl Analyzer {
     }
 }
 
+/// Saved bytes are leased through the callback. Drafts mask saved rows.
+pub enum Projected<'a> {
+    Saved(&'a [u8]),
+    Draft,
+}
 pub struct CandidateScope {
     binding: Weak<()>,
     analysis: Analysis,
@@ -26,6 +31,7 @@ struct SavedCoverage {
     epoch: Option<u64>,
     base_revision: u64,
     clean: bool,
+    marker: Option<(String, Lease)>,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
     segments: BTreeMap<u64, (u32, Lease)>,
@@ -47,11 +53,11 @@ impl BoundFiles {
         &self,
         scope: &CandidateScope,
         c: &Cancellation,
-        read: impl FnOnce(&Store) -> Result<T>,
+        read: impl FnOnce(&mut Store) -> Result<T>,
     ) -> Result<T> {
-        let state = self.session.rt.state.lock().unwrap();
+        let mut state = self.session.rt.state.lock().unwrap();
         self.validate(&state, c)?;
-        let store = state.store.as_ref().ok_or(Error::Stale)?;
+
         if state.analyzers[&scope.analysis.provider]
             .writes
             .load(Ordering::Relaxed)
@@ -59,21 +65,22 @@ impl BoundFiles {
         {
             return Err(Error::Stale);
         }
-        read(store)
+        read(state.store.as_mut().ok_or(Error::Stale)?)
     }
     pub(super) fn calibrate(
         &self,
         session: &str,
         id: &Analysis,
+        marker: Option<&str>,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
         self.check(session)?;
-        if self.epoch.is_none() {
+        let Some(epoch) = self.epoch else {
             return Ok(None);
-        }
+        };
         let (generation, data_version, base_revision) = {
             let state = self.session.rt.state.lock().unwrap();
             self.validate(&state, c)?;
@@ -111,6 +118,7 @@ impl BoundFiles {
                 epoch: self.epoch,
                 base_revision,
                 clean: true,
+                marker: None,
                 segments: BTreeMap::new(),
                 unconditional: Vec::new(),
                 max_uri: 0,
@@ -124,7 +132,11 @@ impl BoundFiles {
                 saved.clean = false;
                 None
             } else {
-                let stamp = self.observe(self.files.confirmed_digest(uri))?;
+                let stamp = self.observe(if marker.is_some() {
+                    self.files.authorized_digest(uri, epoch)
+                } else {
+                    self.files.confirmed_digest(uri)
+                })?;
                 if let Some(hash) = stamp {
                     match self.session.read(session, uri) {
                         Ok(snapshot) if source_digest(snapshot.text.as_bytes())? != hash => {
@@ -150,6 +162,9 @@ impl BoundFiles {
                     Entry::Vacant(entry) => entry.insert((0, budget.reserve_spare(256)?)),
                 };
                 slot.0 |= 1 << (doc % 32);
+            } else if marker.is_some() {
+                // Never retain an inventory of holes for an unusable projection.
+                saved.clean = false;
             } else {
                 let charge =
                     budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;
@@ -160,6 +175,26 @@ impl BoundFiles {
         self.current_store(&scope, c, |store| scope.verify(store))?;
         if scope.saved.segments.is_empty() {
             return Ok(None);
+        }
+        if let Some(marker) = marker {
+            if !scope.saved.clean || !scope.saved.unconditional.is_empty() {
+                return Ok(None);
+            }
+            let lease = budget.reserve_spare(marker.len())?;
+            let keys = [marker.to_owned()];
+            for (&segment, (mask, _)) in &scope.saved.segments {
+                self.check(session)?;
+                let marked = self.current_store(&scope, c, |store| {
+                    store.matching_documents(segment, &keys, c)
+                })?;
+                if marked & mask != *mask {
+                    return Ok(None);
+                }
+            }
+            self.check(session)?;
+            self.current_store(&scope, c, |store| scope.verify(store))?;
+            let [name] = keys;
+            Arc::get_mut(&mut scope.saved).unwrap().marker = Some((name, lease));
         }
         Ok(Some(scope))
     }
@@ -208,6 +243,52 @@ impl BoundFiles {
             _lease: lease,
         }))
     }
+    pub(super) fn project(
+        &self,
+        scope: &CandidateScope,
+        marker: &str,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if scope
+            .saved
+            .marker
+            .as_ref()
+            .is_none_or(|(name, _)| name != marker)
+        {
+            return Ok(false);
+        }
+        let epoch = self.epoch.ok_or(Error::Stale)?;
+        let rt = &self.session.rt;
+        self.select(scope, q, c, &mut |uri| {
+            rt.host.check(uri)?;
+            if scope
+                .drafts
+                .binary_search_by(|(path, _)| path.as_str().cmp(uri))
+                .is_ok()
+            {
+                return visit(uri, Projected::Draft);
+            }
+            let stamp = self
+                .observe(self.files.authorized_digest(uri, epoch))?
+                .ok_or(Error::Unavailable)?;
+            self.check(q.session)?;
+            let (bytes, _lease) = self.current_store(scope, c, |store| {
+                scope.verify(store)?;
+                store
+                    .probe(&rt.budget, q.analysis, uri, &stamp)?
+                    .ok_or(Error::Unavailable)
+            })?;
+            self.check(q.session)?;
+            self.current_store(scope, c, |store| scope.verify(store))?;
+            visit(uri, Projected::Saved(&bytes))
+        })
+    }
+
     pub(super) fn select(
         &self,
         scope: &CandidateScope,

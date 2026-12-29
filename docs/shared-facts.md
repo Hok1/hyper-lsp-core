@@ -150,3 +150,14 @@ let scope = h.rebind_candidates(session_id, &previous, &cancel)?;
 - Rust 需用当前文档和所有受影响草稿重算模块入口、依赖、可见性和 cfg 等闭包。仅在证明键集覆盖所有相关保存文件后使用 visit_candidates。若无法在查询前确定影响范围，走完整授权求解。不能把草稿 URI 必达当作其新增依赖也必达。不要复用上轮 Prepared 的待处理集。
 - Ok(None) 或预算不足时使用完整授权路径。取消、撤权、过期均丢弃本轮结果。同提供方写入或数据库外部变化会使证明失效。重开、切换工作树或替换会话后重新校准。没有 SQLite 的消费者保留原路径，旧宿主默认返回 Ok(None)。
 - 复验命令为 `cargo test --locked --offline --all-features --test persisted_facts rebind`。仅验证 Core 成员范围，不代表 Rust 语义或 Desktop 响应达标。
+
+### 可选的已校准投影读取（Windows + SQLite）
+
+适用于持久事实已经包含完整文件级信息的 Provider。H1 和 SQLite 格式不变。语言先更新 Analysis 版本或配置，在同一次提取中通过 FactWriter::candidate_keys 一次提交原有候选键、操作专属版本标记和完整的召回键。标记必须是保留键，只有能证明完整时才写入。确实没有符号的文件也写标记。语法缺口、未知语义或旧数据不能补签。对旧版事实按保存文件重新提取，仍用原库，无需手动清除。
+
+1. 宿主在 WorkspaceFiles::authorized_digest(uri, epoch) 同时验证当前路径读取权限与可信保存态摘要。返回 SHA-256 前核对授权、工作树和连续有效的清单代次。拒绝越权，无法证明返回 None。监听失联、外改、权限或成员变化前退役代次，重校准后使用新代次。旧宿主默认不支持。仅有 confirmed_digest 或 mtime 不足以启用。
+2. 干净绑定调用 h.prepare_projection(session, &analysis, marker, &cancel)。Core 检查每个文件的摘要、身份、密封键集及对应文档的标记位。缺失、空清单、草稿起步或旧宿主无法取得证明。只在相同绑定、分析身份和标记下复用，纯草稿编辑可按上节 rebind_candidates。
+3. 调用 h.visit_projected(&scope, marker, query, &cancel, &mut visitor)。Provider 保证 CandidateQuery::proven_keys 覆盖操作全部相关输入。必要时用完整标记遍历全部文件。回调接收 URI 和 Projected::Saved(&[u8]) 或 Projected::Draft。保存字节仅借用到此次回调结束，解码、复制、排序和页面须另计租约。草稿使用当前会话授权读取，重新求解受影响依赖。Core 不定义名称匹配、类别、排序或语言完整性。
+4. 回调在运行时锁外执行，仅暂存。true 表示遍历成功。false、None、租约或缓存不可用时丢弃暂存，执行完整授权路径，不能宣称空集或 Ready。取消、撤权和 Stale 拒绝交付。语言与宿主按原规则绑定请求、版本、清单、会话、查询、排序、页大小及相邻偏移，最终复验后交付。候选证明不可替代用户打开文件时的目标核验。
+
+复验用 cargo test --offline --locked --all-features --test persisted_facts verified_projection -- --show-output。测试 Provider 用单字符召回和有界页面模拟两个独立窗口，实际范围、组合排序与 Desktop 响应仍需各消费方验证。

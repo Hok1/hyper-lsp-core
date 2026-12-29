@@ -1,0 +1,543 @@
+use super::*;
+use std::sync::atomic::AtomicBool;
+const MARKER: &str = "fixture/symbols/v1";
+const TEXT: &str = "😀Äbc\n😀Äbc";
+const NOISE: &str = "other";
+struct Inventory {
+    noise: usize,
+    total: usize,
+    epoch: AtomicUsize,
+    reads: AtomicUsize,
+    visits: AtomicUsize,
+    deny: AtomicBool,
+}
+fn path(i: usize) -> String {
+    format!("{ROOT}{i:05}")
+}
+const TAIL: usize = 228;
+impl Inventory {
+    fn new(noise: usize) -> Arc<Self> {
+        Arc::new(Self {
+            noise,
+            total: noise + TAIL,
+            epoch: 1.into(),
+            reads: 0.into(),
+            visits: 0.into(),
+            deny: false.into(),
+        })
+    }
+    fn slot(&self, u: &str) -> Result<usize> {
+        let i = u
+            .strip_prefix(ROOT)
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or(Error::Denied)?;
+        if self.deny.load(Ordering::Acquire) || i >= self.total || u != path(i) {
+            return Err(Error::Denied);
+        }
+        Ok(usize::from(i >= self.noise))
+    }
+    fn text(&self, u: &str) -> Result<&'static str> {
+        Ok([NOISE, TEXT][self.slot(u)?])
+    }
+}
+impl WorkspaceFiles for Inventory {
+    fn authorized_digest(&self, u: &str, epoch: u64) -> Result<Option<[u8; 32]>> {
+        if self.trusted_epoch() != Some(epoch) {
+            return Err(Error::Stale);
+        }
+        self.confirmed_digest(u)
+    }
+
+    fn trusted_epoch(&self) -> Option<u64> {
+        let e = self.epoch.load(Ordering::Acquire);
+        (e > 0).then_some(e as u64)
+    }
+    fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        for i in 0..self.total {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.visits.fetch_add(1, Ordering::Relaxed);
+            f(&path(i))?
+        }
+        Ok(())
+    }
+    fn read(&self, u: &str) -> Result<Arc<str>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.text(u)?.into())
+    }
+    fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+        Ok(Some(STAMPS[self.slot(u)?]))
+    }
+}
+const STAMPS: [[u8; 32]; 2] = [
+    [
+        217, 41, 138, 16, 209, 176, 115, 88, 55, 220, 75, 216, 93, 172, 100, 27, 15, 60, 239, 39,
+        164, 126, 93, 83, 165, 79, 47, 63, 91, 47, 207, 250,
+    ],
+    [
+        197, 118, 37, 171, 163, 247, 84, 90, 210, 165, 123, 186, 140, 136, 252, 247, 114, 27, 246,
+        210, 49, 244, 64, 27, 155, 106, 64, 33, 237, 203, 69, 29,
+    ],
+];
+#[test]
+fn verified_saved_hits_do_not_read_sources() {
+    let dir = CacheDir::new();
+    let budget = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
+    let id = key("fixture");
+    rt.install_elastic(id.clone(), |_, _, _, w| {
+        w.candidate_keys(&[MARKER.into()])?;
+        w.append(b"opaque")
+    })
+    .unwrap();
+    let s = rt.session("s").unwrap();
+    let c = Cancellation::default();
+    let mut files = Inventory::new(0);
+    Arc::get_mut(&mut files).unwrap().total = 1;
+    let u = path(0);
+    rt.apply(&[save(&u, TEXT)]).unwrap();
+    s.facts(&s.view(&id, &u).unwrap(), &c).unwrap();
+    let h = s.handle_with_files(files.clone());
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    let ordinary = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
+    assert!(
+        !h.visit_projected(&ordinary, MARKER, q, &c, &mut |_, _| panic!())
+            .unwrap()
+    );
+    assert!(
+        h.prepare_projection("s", &id, "unknown", &c)
+            .unwrap()
+            .is_none()
+    );
+    let p = h.prepare_projection("s", &id, MARKER, &c).unwrap().unwrap();
+    assert!(
+        !h.visit_projected(&p, "different", q, &c, &mut |_, _| panic!())
+            .unwrap()
+    );
+    let mut seen = 0;
+    assert!(
+        h.visit_projected(&p, MARKER, q, &c, &mut |uri, value| {
+            assert_eq!(uri, u);
+            assert!(matches!(value, Projected::Saved(b"opaque")));
+            seen += 1;
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(seen, 1);
+    let before = budget.in_use();
+    let pressure = budget.reserve(2_000_000 - before).unwrap();
+    assert!(
+        h.visit_projected(&p, MARKER, q, &c, &mut |_, _| panic!())
+            .is_err()
+    );
+    drop(pressure);
+    assert_eq!(budget.in_use(), before);
+    let stopped = Cancellation::default();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        let barrier = &barrier;
+        let token = stopped.clone();
+        threads.spawn(move || {
+            barrier.wait();
+            token.cancel();
+            barrier.wait();
+        });
+        assert!(matches!(
+            h.visit_projected(&p, MARKER, q, &stopped, &mut |_, _| {
+                barrier.wait();
+                barrier.wait();
+                Ok(())
+            }),
+            Err(Error::Cancelled)
+        ));
+    });
+    assert_eq!(budget.in_use(), before);
+    rt.apply(&[save(&u, "😀Öbc\n😀Öbc")]).unwrap();
+    assert!(matches!(
+        h.visit_projected(&p, MARKER, q, &c, &mut |_, _| panic!()),
+        Err(Error::Stale)
+    ));
+    assert_eq!(
+        files.reads.load(Ordering::Relaxed),
+        0,
+        "saved payload reread source"
+    );
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
+struct Row {
+    matched: String,
+    display: String,
+    kind: String,
+    range: Range,
+}
+fn rows(text: &str) -> Vec<Row> {
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            let name = line.trim_start_matches('😀');
+            let start = Position {
+                line: i as u32,
+                character: (line.len() != name.len()) as u32 * 2,
+            };
+            Row {
+                matched: name.into(),
+                display: format!("{name}({i})"),
+                kind: "method".into(),
+                range: Range {
+                    start,
+                    end: Position {
+                        character: line.encode_utf16().count() as u32,
+                        ..start
+                    },
+                },
+            }
+        })
+        .collect()
+}
+
+struct Ready(CandidateScope, Analysis);
+type Hit = (String, Range, String, String);
+struct Cursor<'a> {
+    p: &'a Ready,
+    term: String,
+    ticket: u64,
+    size: usize,
+    offset: usize,
+    last: Hit,
+}
+struct Page<'a> {
+    rows: Vec<Hit>,
+    next: Option<Cursor<'a>>,
+    total: usize,
+    _lease: Lease,
+}
+fn page<'a, const SIZE: usize>(
+    h: &Handle,
+    p: &'a Ready,
+    term: &str,
+    ticket: u64,
+    offset: usize,
+    after: Option<&Cursor<'_>>,
+    c: &Cancellation,
+) -> Result<Page<'a>> {
+    if c.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if after.map_or(offset != 0, |a| {
+        !std::ptr::eq(a.p, p)
+            || a.term != term
+            || a.offset != offset
+            || a.ticket != ticket
+            || a.size != SIZE
+    }) {
+        return Err(Error::Stale);
+    }
+    let lower = term.to_lowercase();
+    let ch = lower.chars().next().ok_or(Error::Invalid)?;
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &p.1,
+        proven_keys: Some(&[format!("s:{ch}")]),
+    };
+
+    let _lease = h.reserve((SIZE + 2) * (std::mem::size_of::<Hit>() + 128) + term.len())?;
+    let mut heap = std::collections::BinaryHeap::with_capacity(SIZE + 1);
+    let mut total = 0;
+    if !h.visit_projected(&p.0, "sealed", q, c, &mut |u, value| {
+        let _scratch = h.reserve(2048)?;
+        let decoded: Vec<Row> = match value {
+            Projected::Saved(data) => serde_json::from_slice(data).map_err(|_| Error::Invalid)?,
+            Projected::Draft => rows(&h.read("s", u)?.text),
+        };
+        for r in decoded {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !r.matched.to_lowercase().contains(&lower) {
+                continue;
+            }
+            total += 1;
+            let hit = (u.to_string(), r.range, r.display, r.kind);
+            if after.is_none_or(|a| hit > a.last) {
+                heap.push(hit);
+                if heap.len() > SIZE {
+                    heap.pop();
+                }
+            }
+        }
+        Ok(())
+    })? {
+        return Err(Error::Unavailable);
+    }
+    let rows = heap.into_sorted_vec();
+    let offset = offset + rows.len();
+    let next = (offset < total).then(|| Cursor {
+        p,
+        term: term.into(),
+        ticket,
+        size: SIZE,
+        offset,
+        last: rows.last().unwrap().clone(),
+    });
+    Ok(Page {
+        rows,
+        next,
+        total,
+        _lease,
+    })
+}
+#[test]
+fn ready_reads_persisted_rows_without_source() {
+    for n in [100, 10000] {
+        let dir = CacheDir::new();
+        {
+            let budget = Arc::new(Budget::new(100_000_000));
+            let rt =
+                Runtime::open_managed("test/tree/grant", ROOT, budget.clone(), &dir.0, 3 << 30)
+                    .unwrap();
+            let id = Analysis {
+                provider: "fixture".into(),
+                config: "symbols".into(),
+                version: 1,
+            };
+            rt.install_elastic(id.clone(), |_, text, _, w| {
+                let r = rows(text);
+                let mut keys = vec!["sealed".to_string()];
+                for item in &r {
+                    for ch in item.matched.to_lowercase().chars() {
+                        keys.push(format!("s:{ch}"));
+                    }
+                }
+                w.candidate_keys(&keys)?;
+                w.append(&serde_json::to_vec(&r).unwrap())
+            })
+            .unwrap();
+            let s = rt.session("s").unwrap();
+            let c = Cancellation::default();
+
+            let files = Inventory::new(n);
+            for start in (0..n + TAIL).step_by(32) {
+                let batch = (start..(start + 32).min(n + TAIL))
+                    .map(path)
+                    .collect::<Vec<_>>();
+                rt.apply(
+                    &batch
+                        .iter()
+                        .map(|u| Change::Saved {
+                            uri: u.clone(),
+                            text: files.text(u).unwrap().into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+                s.facts_batch(
+                    &batch
+                        .iter()
+                        .map(|u| s.view(&id, u).unwrap())
+                        .collect::<Vec<_>>(),
+                    &c,
+                )
+                .unwrap();
+                rt.release_saved(
+                    &s,
+                    s.revision(),
+                    &batch.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &c,
+                )
+                .unwrap();
+            }
+            let h = s.handle_with_files(files.clone());
+
+            let t = std::time::Instant::now();
+            let p = Ready(
+                h.prepare_projection("s", &id, "sealed", &c)
+                    .unwrap()
+                    .unwrap(),
+                id.clone(),
+            );
+            let calibration = t.elapsed();
+            let before = rt.cache_stats().unwrap().hits;
+            let mut times = vec![];
+            let mut cursor = None;
+            let mut seen = 0;
+            loop {
+                let t = std::time::Instant::now();
+                let w = page::<150>(&h, &p, "äB", 7, seen, cursor.as_ref(), &c).unwrap();
+                times.push(t.elapsed());
+                assert_eq!(w.total, TAIL * 2);
+                for (uri, range, display, kind) in w.rows {
+                    let line = (seen % 2) as u32;
+                    assert_eq!(uri, path(n + seen / 2));
+                    assert_eq!(
+                        range,
+                        Range {
+                            start: Position { line, character: 2 },
+                            end: Position { line, character: 5 }
+                        }
+                    );
+                    assert_eq!(display, format!("Äbc({line})"));
+                    assert_eq!(kind, "method");
+                    seen += 1;
+                }
+                cursor = w.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(seen, 456);
+            assert_eq!(times.len(), 4);
+            let stats = rt.cache_stats().unwrap();
+            assert_eq!(stats.hits - before, 4 * TAIL as u64);
+            println!(
+                "SNAP noise={n} calibration={calibration:?} pages={times:?} hit={} reads={} db={} peak={}",
+                stats.hits - before,
+                files.reads.load(Ordering::Relaxed),
+                stats.database_bytes,
+                budget.peak()
+            );
+            // Model 100-row provider windows independently of 150-row host windows.
+            let mut provider_token = None;
+            let mut pos = 0;
+            let mut windows = Vec::new();
+            loop {
+                let w = page::<100>(&h, &p, "äB", 12, pos, provider_token.as_ref(), &c).unwrap();
+                windows.push(w.rows.len());
+                for row in w.rows {
+                    assert_eq!(row.0, path(n + pos / 2));
+                    assert_eq!(row.1.start.line, (pos % 2) as u32);
+                    pos += 1;
+                }
+                provider_token = w.next;
+                if provider_token.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(windows, [100, 100, 100, 100, 56]);
+            let first = page::<150>(&h, &p, "Ä", 8, 0, None, &c).unwrap();
+            assert_eq!(first.total, 456);
+            let token = first.next.as_ref();
+            assert!(matches!(
+                page::<100>(&h, &p, "Ä", 8, 150, token, &c),
+                Err(Error::Stale)
+            ));
+            for (term, ticket, offset) in [("Ä", 8, 300), ("Ä", 7, 150), ("ä", 8, 150)] {
+                assert!(matches!(
+                    page::<150>(&h, &p, term, ticket, offset, token, &c),
+                    Err(Error::Stale)
+                ));
+            }
+            assert_eq!(page::<150>(&h, &p, "äX", 9, 0, None, &c).unwrap().total, 0);
+            let stop = Cancellation::default();
+            stop.cancel();
+            assert!(matches!(
+                page::<150>(&h, &p, "Ä", 8, 150, token, &stop),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(files.visits.load(Ordering::Relaxed), n + TAIL);
+            assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+            if n == 10000 {
+                let t = std::time::Instant::now();
+                let broad = page::<150>(&h, &p, "O", 13, 0, None, &c).unwrap();
+                let first_ms = t.elapsed();
+                assert_eq!(broad.total, n);
+                let second = page::<150>(&h, &p, "O", 13, 150, broad.next.as_ref(), &c).unwrap();
+                assert_eq!(second.rows[0].0, path(150));
+                assert_eq!(second.total, n);
+                assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+                println!(
+                    "BROAD count={n} first={first_ms:?} two={:?} reads=0",
+                    t.elapsed()
+                );
+            }
+            let edit = |uri: String, text: &str| Change::Edit {
+                session: "s".into(),
+                document: Document { uri, version: 2 },
+                text: text.into(),
+            };
+            rt.apply(&[
+                edit(path(n), "removed"),
+                edit(path(0), "Äbc"),
+                edit(format!("{ROOT}draft"), "Äbc"),
+            ])
+            .unwrap();
+            let next = s.handle_with_files(files.clone());
+            let reb = Ready(
+                next.rebind_candidates("s", &p.0, &c).unwrap().unwrap(),
+                id.clone(),
+            );
+            assert!(matches!(
+                page::<150>(&next, &reb, "Ä", 8, 150, token, &c),
+                Err(Error::Stale)
+            ));
+            let draft = page::<150>(&next, &reb, "ä", 10, 0, None, &c).unwrap();
+            assert_eq!(draft.total, 456);
+            assert_eq!(draft.rows[0].0, path(0));
+            assert_eq!(draft.rows[1].0, path(n + 1));
+            files.deny.store(true, Ordering::Release);
+            assert!(matches!(
+                page::<150>(&next, &reb, "Ä", 11, 0, None, &c),
+                Err(Error::Denied)
+            ));
+            files.epoch.store(0, Ordering::Release);
+            assert!(matches!(
+                page::<150>(&next, &reb, "Ä", 11, 0, None, &c),
+                Err(Error::Stale)
+            ));
+            rt.revoke();
+            assert!(page::<150>(&next, &reb, "Ä", 11, 0, None, &c).is_err());
+        }
+    }
+}
+
+#[test]
+fn unmarked_and_legacy_rows_require_rebuild_then_reopen_without_extraction() {
+    let dir = CacheDir::new();
+    let c = Cancellation::default();
+    let mut files = Inventory::new(0);
+    Arc::get_mut(&mut files).unwrap().total = 3;
+    for (version, reopen) in [(1, false), (2, false), (2, true)] {
+        let rt = dir.open();
+        let mut id = key("fixture");
+        id.version = version;
+        let before = rt.cache_stats().unwrap().hits;
+        rt.install_elastic(id.clone(), move |uri, _, _, w| {
+            if version == 2 || uri == path(0) {
+                w.candidate_keys(&[MARKER.into()])?;
+            } else if uri == path(1) {
+                w.candidate_keys(&[])?;
+            }
+            w.append(b"opaque")
+        })
+        .unwrap();
+        let s = rt.session("s").unwrap();
+        rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+            .unwrap();
+        s.facts_batch(
+            &(0..3)
+                .map(|i| s.view(&id, &path(i)).unwrap())
+                .collect::<Vec<_>>(),
+            &c,
+        )
+        .unwrap();
+        let h = s.handle_with_files(files.clone());
+        assert_eq!(
+            h.prepare_projection("s", &id, MARKER, &c)
+                .unwrap()
+                .is_some(),
+            version == 2
+        );
+        if reopen {
+            assert_eq!(rt.cache_stats().unwrap().hits - before, 3);
+            assert_eq!(rt.cache_stats().unwrap().writes, 0);
+        }
+    }
+}

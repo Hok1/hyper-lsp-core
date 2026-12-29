@@ -2541,3 +2541,6 @@ fn inline_segments_preserve_tail_and_expire_only_the_replaced_file() {
 
 #[path = "support/candidate_scope.rs"]
 mod candidate_scope;
+
+#[path = "support/verified_projection.rs"]
+mod verified_projection;

@@ -524,7 +524,14 @@ impl Store {
                     )?;
                     if let Some((marker, body)) = section {
                         let hash = section_digest(&seal, source, marker, body)?;
-                        require_insert(tx.prepare_cached("INSERT INTO candidate_section(id,marker,body,checksum) VALUES(?,?,?,?)")?.execute(params![doc,marker,body,hash.as_slice()])?)?;
+                        let mut insert_section=tx.prepare_cached(
+                            "INSERT INTO candidate_section(id,marker,body,checksum) VALUES(?,?,?,?)")?;
+                        require_insert(insert_section.execute(params![
+                            doc,
+                            marker,
+                            body,
+                            hash.as_slice()
+                        ])?)?;
                     }
                 }
                 #[cfg(test)]
@@ -551,7 +558,12 @@ impl Store {
             .query_row([], |r| r.get(0))?)
     }
     pub(crate) fn sections_available(&self) -> Result<bool> {
-        Ok(self.index.0.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_section')",[],|row|row.get(0))?)
+        Ok(self.index.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type='table' AND name='candidate_section')",
+            [],
+            |row| row.get(0),
+        )?)
     }
     // No join to the full payload. The verified candidate seal already binds
     // domain, analysis, URI, saved digest, payload checksum and all keys.
@@ -564,13 +576,24 @@ impl Store {
         marker: &str,
     ) -> Result<Option<(Vec<u8>, Lease)>> {
         let conn = &self.index.0;
-        let row=conn.prepare_cached("SELECT d.id,length(s.body) FROM candidate_doc d JOIN candidate_section s USING(id) WHERE d.uri=? AND d.provider=? AND s.marker=?")?
-            .query_row(params![uri,provider,marker],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,usize>(1)?))).optional()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT d.id,length(s.body) FROM candidate_doc d JOIN candidate_section s USING(id)
+             WHERE d.uri=? AND d.provider=? AND s.marker=? AND typeof(s.body)='blob'",
+            )?
+            .query_row(params![uri, provider, marker], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?))
+            })
+            .optional()?;
         let Some((doc, n)) = row else { return Ok(None) };
         let lease = budget.reserve_spare(n)?;
-        let row=conn.prepare_cached("SELECT c.seal,s.body,s.checksum FROM candidate_section s JOIN candidate_check c USING(id)
-             WHERE s.id=? AND s.marker=? AND length(s.body)=? AND length(c.seal)=32 AND length(s.checksum)=32")?
-            .query_row(params![doc,marker,n],|r|Ok((r.get::<_,[u8;32]>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,[u8;32]>(2)?))).optional()?;
+        let row = conn.prepare_cached(
+            "SELECT c.seal,s.body,s.checksum FROM candidate_section s JOIN candidate_check c USING(id)
+             WHERE s.id=? AND s.marker=? AND typeof(s.body)='blob' AND length(s.body)=?
+             AND length(c.seal)=32 AND length(s.checksum)=32",
+        )?.query_row(params![doc,marker,n],|r|Ok((
+            r.get::<_,[u8;32]>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,[u8;32]>(2)?
+        ))).optional()?;
         let Some((seal, bytes, expected)) = row else {
             return Ok(None);
         };

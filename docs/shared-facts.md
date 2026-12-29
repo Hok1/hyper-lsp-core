@@ -175,3 +175,12 @@ let scope = h.rebind_candidates(session_id, &previous, &cancel)?;
 4. 语言按原声明顺序保留重载与多重集，提供匹配名、展示名、kind 和完整 UTF-16 范围。仅在原有顺序与 URI 顺序等价或可证明有序合并时采用。可在同一版本化载荷中先放长度定界的紧凑字段，跳过大语义体的反序列化。Core 仍校验并读取完整文件级字节，当前没有分片读。变更编码必须升级分析版本并重建。没有独立符号库。
 5. Provider 对页内剩余项计租约并在下一页先继续消费。宿主按已有路径和完整范围去重、维持原有批次顺序与过滤规则。只有穷尽全部必要分区、草稿、页内余项且最终复核成功后才知道精确总数。若界面要求第一页附精确总数，应等待查全或使用已有经证实的计数。不可将首批、文件数、候选数或单个分区完成当作全集。语义不确定仍保留 Partial。
 6. 每个计划在 Windows x64 预留每成员 16 字节的编号与排序空间，另有分区位图、单文件载荷和消费者租约。计划穷尽、丢弃或失败时归还。预算不足时走完整路径，不能截尾。完整的测试调用示例见 tests/support/verified_projection.rs，命令为 `cargo test --locked --offline --all-features --test persisted_facts verified_projection -- --show-output`。
+
+### 可选的独立紧凑段
+
+完整事实和独立段由同一个分析器一次产生。SQLite 在首次使用时按需增加 candidate_section 表，复用 candidate_doc 的文档编号、密封凭证、删除生命周期和原 FULL 事务。无需第二个库、第二遍解析或手动删除旧缓存。
+
+- 生产者升级 Analysis 的版本或配置。对授权保存输入，在 wants_candidate_keys 为真时先调用 candidate_keys，再调用一次 candidate_section(marker, bytes)。标记必须在密封键集中且代表本操作完整，不能为缺失的语义签名。继续用 append 等原入口写完整事实。Provider 负责输入和解码暂存租约，Core 为独立段的副本计费直到事务结束。一次批次任意一项失败，整组不发布。
+- 对旧库先按原流程授权、核对内容、按新分析版本后台增量补建。旧行缺段或验证失败均不能视为就绪。若已有同版本坏记录，需要对已知受影响 URI 显式 invalidate 后重算。不可用旧标记推断新段已经写入。关闭后正常重开仍须校准，每个成员检查一次段内容、摘要和密封凭证，查询仅读取候选段。
+- 调用 prepare_section 代替 prepare_partition，入参相同。使用原 plan_projection，以 next_section 代替 next_projected。Projected::Saved 此时只借用当前段，Projected::Draft 仍按会话正文实时分析。两类消费入口不能交叉使用。非连续可信清单、授权不足、未知成员、旧数据或预算压力按上节回退。只能在穷尽全部必要结果与复核后发布精确总数。
+- 不应在完整 Unit 后再附加同一份紧凑段。语言负责紧凑编码、相同符号多重集和稳定排序。Core 不解释字节。磁盘开销包括 SQLite 数据页、标记、摘要及回滚日志。实际耗时须分别测校准、首批可交付和完整耗尽。Core 夹具不代表用户端到端 P95。

@@ -831,7 +831,7 @@ fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
         proven_keys: Some(&[MARKER.into()]),
     };
     let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
-    let _pressure = pool.reserve(2_000_000 - pool.in_use() - 4096).unwrap();
+    let pressure = pool.reserve(2_000_000 - pool.in_use() - 4096).unwrap();
     let mut count = 0;
     while h
         .next_section(&p, &mut plan, &c, &mut |_, v| {
@@ -841,6 +841,48 @@ fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
         })
         .expect("compact symbols should not require the 64 KiB unit")
     {}
+    drop(pressure);
+    rt.apply(&[Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: path(1),
+            version: 2,
+        },
+        text: "new draft".into(),
+    }])
+    .unwrap();
+    let fresh = s.handle_with_files(files.clone());
+    let rebound = fresh.rebind_candidates("s", &p, &c).unwrap().unwrap();
+    let q = CandidateQuery {
+        revision: fresh.revision(),
+        ..q
+    };
+    let mut work = fresh
+        .plan_projection(&rebound, MARKER, q, &c)
+        .unwrap()
+        .unwrap();
+    let mut pos = 0;
+    while fresh
+        .next_section(&rebound, &mut work, &c, &mut |uri, v| {
+            assert_eq!(uri, path(pos));
+            assert_eq!(matches!(v, Projected::Draft), pos == 1);
+            pos += 1;
+            Ok(())
+        })
+        .unwrap()
+    {}
+    assert_eq!(pos, 3);
+    let mut work = fresh
+        .plan_projection(&rebound, MARKER, q, &c)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fresh.next_section(&rebound, &mut work, &c, &mut |_, _| {
+            files.epoch.store(0, Ordering::Release);
+            Ok(())
+        }),
+        Err(Error::Stale)
+    ));
     assert_eq!(count, 3);
     assert_eq!(files.reads.load(Ordering::Relaxed), 0);
 }

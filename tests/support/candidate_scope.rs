@@ -1002,3 +1002,5 @@ fn rebind_reclaims_draft_leases_and_rejects_intervening_projection_writes() {
         Err(Error::Stale)
     ));
 }
+
+include!("symbol_probe.rs");

@@ -653,17 +653,18 @@ impl Session {
     }
 
     #[cfg(all(windows, feature = "sqlite"))]
+    /// Per-call stage, independent of historic cache errors. Prepare pressure
+    /// is not evidence of a permanent file limit. SQLite FULL does not
+    /// distinguish a connection page ceiling from an exhausted volume.
     pub fn facts_batch_diagnosed(
         &self,
         views: &[View],
         cancel: &Cancellation,
         workers: usize,
     ) -> std::result::Result<Vec<Arc<Facts>>, BatchFailure> {
-        self.facts_batch_parallel(views, cancel, workers)
-            .map_err(|error| BatchFailure {
-                stage: BatchStage::Prepare,
-                error,
-            })
+        let mut stage = BatchStage::Prepare;
+        self.batch_inner(views, cancel, workers, &mut stage)
+            .map_err(|error| BatchFailure { stage, error })
     }
 
     /// Prepare saved views with at most workers lanes including the calling thread.
@@ -673,6 +674,17 @@ impl Session {
         views: &[View],
         cancel: &Cancellation,
         workers: usize,
+    ) -> Result<Vec<Arc<Facts>>> {
+        self.facts_batch_diagnosed(views, cancel, workers)
+            .map_err(|failure| failure.error)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn batch_inner(
+        &self,
+        views: &[View],
+        cancel: &Cancellation,
+        workers: usize,
+        stage: &mut BatchStage,
     ) -> Result<Vec<Arc<Facts>>> {
         if parallel::active() {
             return Err(Error::Conflict);
@@ -742,7 +754,7 @@ impl Session {
                         .and_then(elastic::Projection::section),
                 )
             });
-            if let Err(e) = store.save_rows(rows, cancel) {
+            if let Err(e) = store.save_rows_diagnosed(rows, cancel, stage) {
                 if e != Error::Cancelled {
                     store.record(e.clone());
                 }

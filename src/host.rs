@@ -95,8 +95,16 @@ pub enum AdmissionFailure {
     ExceedsCapacity,
 }
 impl Budget {
+    /// Reserve real bytes, including normal peer eviction. Busy is retryable.
+    /// ExceedsCapacity describes this request only, never an entire file.
     pub fn admit(&self, bytes: usize) -> std::result::Result<Lease, AdmissionFailure> {
-        self.reserve(bytes).map_err(|_| AdmissionFailure::Busy)
+        self.reserve(bytes).map_err(|_| {
+            if bytes > self.capacity {
+                AdmissionFailure::ExceedsCapacity
+            } else {
+                AdmissionFailure::Busy
+            }
+        })
     }
 
     pub(crate) fn capacity(&self) -> usize {

@@ -168,6 +168,30 @@ impl Drop for Lease {
     }
 }
 pub trait HostServices: Send + Sync {
+    /// Verify a clean trusted inventory and a versioned provider completeness
+    /// marker on every sealed file. None requires normal authorized resolution.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_projection(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _marker: &str,
+        _c: &Cancellation,
+    ) -> Result<Option<crate::shared::CandidateScope>> {
+        Ok(None)
+    }
+    /// Borrow one authorized saved payload at a time. Resolve Draft via the
+    /// current session. Discard all staged output on false or any error.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn visit_projected(
+        &self,
+        _scope: &crate::shared::CandidateScope,
+        _query: crate::shared::CandidateQuery<'_>,
+        _c: &Cancellation,
+        _visit: &mut dyn FnMut(&str, crate::shared::Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Calibrate a provider once at readiness. None means full traversal required.
     #[cfg(all(windows, feature = "sqlite"))]
     fn prepare_candidates(

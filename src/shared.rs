@@ -29,7 +29,7 @@ mod elastic;
 #[path = "shared_parallel.rs"]
 mod parallel;
 #[cfg(all(windows, feature = "sqlite"))]
-pub use candidates::{CandidateQuery, CandidateScope};
+pub use candidates::{CandidateQuery, CandidateScope, Projected};
 use elastic::Extraction;
 #[cfg(all(windows, feature = "sqlite"))]
 struct Pending {
@@ -976,6 +976,14 @@ impl HostServices for Session {
 /// strict lexical order. Reject unknown paths and changed sources on read.
 /// Invalidate the binding on permission, manifest or source changes.
 pub trait WorkspaceFiles: Send + Sync {
+    /// Explicit read permission AND exact saved SHA-256 for this URI in this
+    /// continuously trusted epoch. Retire the epoch before any content,
+    /// membership or grant change. Deny unauthorized paths. None opts out.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn authorized_digest(&self, _uri: &str, _epoch: u64) -> Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
+
     /// SHA-256 over exact saved UTF-8 bytes confirmed in this trusted epoch.
     /// Never infer from metadata. Missing evidence keeps this file in every plan.
     #[cfg(all(windows, feature = "sqlite"))]
@@ -1287,6 +1295,29 @@ impl BoundFiles {
 }
 impl HostServices for BoundFiles {
     #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_projection(
+        &self,
+        session: &str,
+        id: &Analysis,
+        marker: &str,
+        c: &Cancellation,
+    ) -> Result<Option<CandidateScope>> {
+        if marker.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.calibrate(session, id, Some(marker), c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn visit_projected(
+        &self,
+        scope: &CandidateScope,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        self.project(scope, q, c, visit)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
     fn rebind_candidates(
         &self,
         session: &str,
@@ -1302,7 +1333,7 @@ impl HostServices for BoundFiles {
         analysis: &Analysis,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
-        self.calibrate(session, analysis, c)
+        self.calibrate(session, analysis, None, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn visit_candidates(

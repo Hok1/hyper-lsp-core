@@ -297,3 +297,7 @@ fn scope_bytes(id: &Analysis) -> usize {
         + id.provider.len()
         + id.config.len()
 }
+
+#[cfg(test)]
+#[path = "../tests/support/symbol_snapshot.rs"]
+mod symbol_snapshot;

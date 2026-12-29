@@ -382,6 +382,7 @@ impl BoundFiles {
         scope: &CandidateScope,
         marker: &str,
         q: CandidateQuery<'_>,
+        names: bool,
         c: &Cancellation,
     ) -> Result<Option<ProjectionPlan>> {
         if c.cancelled() {
@@ -392,6 +393,13 @@ impl BoundFiles {
             .marker
             .as_ref()
             .is_none_or(|(name, _)| name != marker)
+        {
+            return Ok(None);
+        }
+        if names
+            && (!scope.saved.section
+                || marker.contains(':')
+                || marker.strip_prefix("names/v1/").is_none_or(str::is_empty))
         {
             return Ok(None);
         }
@@ -408,7 +416,7 @@ impl BoundFiles {
             .budget
             .reserve_spare(count.saturating_mul(std::mem::size_of::<(usize, u64)>()))?;
         let mut docs = Vec::with_capacity(count);
-        self.matched(scope, keys, c, |doc, entry| {
+        self.matched(scope, keys, names.then_some(marker), c, |doc, entry| {
             let ranks = entry.ranks.as_ref().ok_or(Error::Invalid)?;
             docs.push((ranks[(doc % 32) as usize], doc));
             Ok(())
@@ -532,7 +540,7 @@ impl BoundFiles {
             saved(uri)?;
         }
         let _scratch = self.session.rt.budget.reserve_spare(scope.saved.max_uri)?;
-        self.matched(scope, keys, c, |doc, _| {
+        self.matched(scope, keys, None, c, |doc, _| {
             let uri = self.current_store(scope, c, |store| {
                 store.candidate_uri(doc, &q.analysis.provider)
             })?;
@@ -563,6 +571,7 @@ impl BoundFiles {
         &self,
         scope: &CandidateScope,
         keys: &[String],
+        names: Option<&str>,
         c: &Cancellation,
         mut emit: impl FnMut(u64, &Segment) -> Result<()>,
     ) -> Result<()> {
@@ -573,8 +582,9 @@ impl BoundFiles {
                 if c.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                matches |= self.current_store(scope, c, |store| {
-                    store.matching_documents(segment, group, c)
+                matches |= self.current_store(scope, c, |store| match names {
+                    Some(marker) => store.matching_names(segment, marker, group, c),
+                    None => store.matching_documents(segment, group, c),
                 })? & entry.mask;
             }
             while matches != 0 {

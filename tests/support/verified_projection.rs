@@ -297,6 +297,7 @@ fn page<'a, const SIZE: usize>(
 }
 #[test]
 fn ready_reads_persisted_rows_without_source() {
+    const NAMES: &str = "names/v1/fixture";
     for n in [100, 10000] {
         let dir = CacheDir::new();
         {
@@ -311,14 +312,17 @@ fn ready_reads_persisted_rows_without_source() {
             };
             rt.install_elastic(id.clone(), |_, text, _, w| {
                 let r = rows(text);
-                let mut keys = vec!["sealed".to_string()];
+                let mut keys = vec!["sealed".to_string(), NAMES.into()];
                 for item in &r {
+                    keys.push(format!("{NAMES}:{}", item.matched.to_lowercase()));
                     for ch in item.matched.to_lowercase().chars() {
                         keys.push(format!("s:{ch}"));
                     }
                 }
                 w.candidate_keys(&keys)?;
-                w.append(&serde_json::to_vec(&r).unwrap())
+                let encoded = serde_json::to_vec(&r).unwrap();
+                w.candidate_section(NAMES, &encoded)?;
+                w.append(&encoded)
             })
             .unwrap();
             let s = rt.session("s").unwrap();
@@ -515,6 +519,53 @@ fn ready_reads_persisted_rows_without_source() {
                 println!(
                     "ORDER term={term} noise={n} pages={pages} matches={total} plan={planned:?} first={:?} tail={last:?} hits={hits} reads=0 plan_charge={charged}",
                     first.unwrap()
+                );
+            }
+            let section = h
+                .prepare_section("s", &id, NAMES, &c, &mut |_, _| Ok(ProjectionRole::Member))
+                .unwrap()
+                .unwrap();
+            let visits = files.visits.load(Ordering::Acquire);
+            for (term, expected, start) in [("äb", TAIL, n), ("o", n, 0), ("absent", 0, 0)] {
+                let query = CandidateQuery {
+                    session: "s",
+                    revision: h.revision(),
+                    analysis: &id,
+                    proven_keys: Some(&[term.into()]),
+                };
+                let used = budget.in_use();
+                let t = std::time::Instant::now();
+                let mut plan = h.plan_names(&section, NAMES, query, &c).unwrap().unwrap();
+                let mut count = 0;
+                let mut matches = 0;
+                let mut first = None;
+                while h
+                    .next_section(&section, &mut plan, &c, &mut |uri, value| {
+                        let Projected::Saved(bytes) = value else {
+                            panic!()
+                        };
+                        assert_eq!(uri, path(start + count));
+                        let decls: Vec<Row> = serde_json::from_slice(bytes).unwrap();
+                        for row in decls {
+                            assert!(row.matched.to_lowercase().contains(term));
+                            matches += 1;
+                            if matches == 150 {
+                                first = Some(t.elapsed());
+                            }
+                        }
+                        count += 1;
+                        Ok(())
+                    })
+                    .unwrap()
+                {}
+                assert_eq!(count, expected);
+                assert_eq!(matches, if term == "äb" { 456 } else { expected });
+                assert_eq!(budget.in_use(), used);
+                assert_eq!(files.visits.load(Ordering::Acquire), visits);
+                assert_eq!(files.reads.load(Ordering::Acquire), 0);
+                println!(
+                    "NAMES noise={n} term={term} docs={count} matches={matches} first150={first:?} full={:?} reads=0",
+                    t.elapsed()
                 );
             }
             let edit = |uri: String, text: &str| Change::Edit {
@@ -1039,4 +1090,75 @@ fn legacy_missing_corrupt_and_replaced_sections_cannot_assert_coverage() {
                 .is_some()
         );
     }
+}
+
+#[test]
+fn whole_names_select_only_matching_sections_in_uri_order() {
+    const M: &str = "names/v1/fixture";
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("names");
+    rt.install_elastic(id.clone(), |u, _, _, w| {
+        let mut keys = vec![M.into(), "usage:äbc".into(), format!("{M}:other")];
+        if u != path(1) {
+            keys.push(format!("{M}:前äbc後"));
+            keys.push(format!("{M}:äbc"));
+        }
+        w.candidate_keys(&keys)?;
+        w.candidate_section(M, u.as_bytes())?;
+        w.append(b"unit")
+    })
+    .unwrap();
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts_batch(
+        &(0..3)
+            .rev()
+            .map(|i| s.view(&id, &path(i)).unwrap())
+            .collect::<Vec<_>>(),
+        &c,
+    )
+    .unwrap();
+    let h = s.handle_with_files(files.clone());
+    let p = h
+        .prepare_section("s", &id, M, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&["äb".into()]),
+    };
+    let mut plan = h.plan_names(&p, M, q, &c).unwrap().expect("complete names");
+    let mut hits = Vec::new();
+    while h
+        .next_section(&p, &mut plan, &c, &mut |u, b| {
+            assert!(matches!(b,Projected::Saved(v) if v==u.as_bytes()));
+            hits.push(u.to_owned());
+            Ok(())
+        })
+        .unwrap()
+    {}
+    assert_eq!(hits, [path(0), path(2)]);
+    assert_eq!(files.reads.load(Ordering::Acquire), 0);
+    assert!(
+        h.plan_names(
+            &p,
+            M,
+            CandidateQuery {
+                proven_keys: None,
+                ..q
+            },
+            &c
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(h.plan_names(&p, MARKER, q, &c).unwrap().is_none());
+    c.cancel();
+    assert!(matches!(h.plan_names(&p, M, q, &c), Err(Error::Cancelled)));
 }

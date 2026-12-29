@@ -1340,6 +1340,16 @@ impl HostServices for BoundFiles {
         self.calibrate(session, id, Some(marker), Some(role), false, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
+    fn plan_names(
+        &self,
+        scope: &CandidateScope,
+        marker: &str,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+    ) -> Result<Option<ProjectionPlan>> {
+        self.plan(scope, marker, q, true, c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
     fn plan_projection(
         &self,
         scope: &CandidateScope,
@@ -1347,7 +1357,7 @@ impl HostServices for BoundFiles {
         q: CandidateQuery<'_>,
         c: &Cancellation,
     ) -> Result<Option<ProjectionPlan>> {
-        self.plan(scope, marker, q, c)
+        self.plan(scope, marker, q, false, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn next_projected(

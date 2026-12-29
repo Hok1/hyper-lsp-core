@@ -1,5 +1,15 @@
 [
   {
+    "rule": "managed-diagnostic",
+    "scope": "managed SQLite low-space negative control",
+    "unit": "existing host volume floor in bytes",
+    "basis": "Existing managed volume policy, #1099 diagnostic only",
+    "effect": "Reject the batch without attributing disk pressure to a source file",
+    "boundary": "low_space_refuses_the_whole_batch_and_keeps_live_answers",
+    "path": "src/index/store/space.rs",
+    "statement": "error: Error::BudgetExceeded"
+  },
+  {
     "rule": "managed-soft",
     "scope": "index::trim_idle_caches",
     "unit": "1,000,000,000 bytes",

@@ -186,5 +186,15 @@
     "boundary": "projection_order_survives_reverse_index_and_draft_mask",
     "path": "src/shared_candidates.rs",
     "statement": ".reserve_spare(uri.len().saturating_add(512))?;"
+  },
+  {
+    "rule": "ordered-plan-invalidation",
+    "scope": "owned one-pass projection continuation",
+    "unit": "plan",
+    "basis": "Transfer pending work so errors release leases before returning",
+    "effect": "Failed plans are stale and cannot resume with a skipped file",
+    "boundary": "projection_order_survives_reverse_index_and_draft_mask",
+    "path": "src/shared_candidates.rs",
+    "statement": "let mut pending = plan.pending.take().ok_or(Error::Stale)?;"
   }
 ]

@@ -177,7 +177,7 @@ pub trait HostServices: Send + Sync {
         _analysis: &crate::shared::Analysis,
         _marker: &str,
         _c: &Cancellation,
-        _role: &mut crate::shared::Classify<'_>,
+        _role: &mut crate::shared::ProjectionClassifier<'_>,
     ) -> Result<Option<crate::shared::CandidateScope>> {
         Ok(None)
     }

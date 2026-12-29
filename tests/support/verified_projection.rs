@@ -359,9 +359,11 @@ fn ready_reads_persisted_rows_without_source() {
 
             let t = std::time::Instant::now();
             let p = Ready(
-                h.prepare_projection("s", &id, "sealed", &c)
-                    .unwrap()
-                    .unwrap(),
+                h.prepare_partition("s", &id, "sealed", &c, &mut |_, _| {
+                    Ok(ProjectionRole::Member)
+                })
+                .unwrap()
+                .unwrap(),
                 id.clone(),
             );
             let calibration = t.elapsed();
@@ -730,7 +732,7 @@ fn projection_order_survives_reverse_index_and_draft_mask() {
     }
     let p = s
         .handle_with_files(files.clone())
-        .prepare_projection("s", &id, MARKER, &c)
+        .prepare_partition("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
         .unwrap()
         .unwrap();
     rt.apply(&[Change::Edit {

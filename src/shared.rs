@@ -30,7 +30,7 @@ mod elastic;
 mod parallel;
 #[cfg(all(windows, feature = "sqlite"))]
 pub use candidates::{
-    CandidateQuery, CandidateScope, Classify, Projected, ProjectionPlan, ProjectionRole,
+    CandidateQuery, CandidateScope, Projected, ProjectionClassifier, ProjectionPlan, ProjectionRole,
 };
 use elastic::Extraction;
 #[cfg(all(windows, feature = "sqlite"))]
@@ -1303,7 +1303,7 @@ impl HostServices for BoundFiles {
         id: &Analysis,
         marker: &str,
         c: &Cancellation,
-        role: &mut Classify<'_>,
+        role: &mut ProjectionClassifier<'_>,
     ) -> Result<Option<CandidateScope>> {
         if marker.is_empty() {
             return Err(Error::Invalid);
@@ -1380,6 +1380,12 @@ impl HostServices for BoundFiles {
         c: &Cancellation,
         visit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<bool> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if scope.partitioned() {
+            return Ok(false);
+        }
         self.select(scope, query, c, visit)
     }
     #[cfg(all(windows, feature = "sqlite"))]

@@ -25,13 +25,23 @@ pub enum ProjectionRole {
     /// Missing or uncertain coverage requires full resolution.
     Unknown,
 }
-pub type Classify<'a> = dyn FnMut(&str, [u8; 32]) -> Result<ProjectionRole> + 'a;
+pub type ProjectionClassifier<'a> = dyn FnMut(&str, [u8; 32]) -> Result<ProjectionRole> + 'a;
 
 /// Single-use ordered work list; contains no source or decoded result.
 pub struct ProjectionPlan {
     binding: Weak<()>,
     coverage: Weak<SavedCoverage>,
-    pending: Option<BTreeMap<String, Lease>>,
+    pending: Option<PendingFiles>,
+    draft: usize,
+}
+struct PendingFiles {
+    docs: Vec<(usize, u64)>,
+    lease: Lease,
+}
+struct Segment {
+    mask: u32,
+    ranks: Option<Box<[usize; 32]>>,
+    _lease: Lease,
 }
 pub struct CandidateScope {
     binding: Weak<()>,
@@ -52,7 +62,8 @@ struct SavedCoverage {
     marker: Option<(String, Lease)>,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
-    segments: BTreeMap<u64, (u32, Lease)>,
+    segments: BTreeMap<u64, Segment>,
+    members: Option<usize>,
     unconditional: Vec<(String, Lease)>,
     max_uri: usize,
 }
@@ -90,7 +101,7 @@ impl BoundFiles {
         session: &str,
         id: &Analysis,
         marker: Option<&str>,
-        mut classify: Option<&mut Classify<'_>>,
+        mut classify: Option<&mut ProjectionClassifier<'_>>,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
         if c.cancelled() {
@@ -139,6 +150,7 @@ impl BoundFiles {
                 clean: true,
                 marker: None,
                 segments: BTreeMap::new(),
+                members: classify.is_some().then_some(0),
                 unconditional: Vec::new(),
                 max_uri: 0,
             }),
@@ -188,9 +200,22 @@ impl BoundFiles {
                 use std::collections::btree_map::Entry;
                 let slot = match saved.segments.entry(doc / 32) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert((0, budget.reserve_spare(256)?)),
+                    Entry::Vacant(entry) => {
+                        let bytes = if saved.members.is_some() { 512 } else { 256 };
+                        let lease = budget.reserve_spare(bytes)?;
+                        entry.insert(Segment {
+                            mask: 0,
+                            ranks: saved.members.map(|_| Box::new([0; 32])),
+                            _lease: lease,
+                        })
+                    }
                 };
-                slot.0 |= 1 << (doc % 32);
+                if let (Some(rank), Some(ranks)) = (&mut saved.members, &mut slot.ranks) {
+                    // visit_files merges all inputs in strictly increasing URI order.
+                    ranks[(doc % 32) as usize] = *rank;
+                    *rank += 1;
+                }
+                slot.mask |= 1 << (doc % 32);
             } else if marker.is_some() {
                 // Never retain an inventory of holes for an unusable projection.
                 saved.clean = false;
@@ -211,12 +236,12 @@ impl BoundFiles {
             }
             let lease = budget.reserve_spare(marker.len())?;
             let keys = [marker.to_owned()];
-            for (&segment, (mask, _)) in &scope.saved.segments {
+            for (&segment, entry) in &scope.saved.segments {
                 self.check(session)?;
                 let marked = self.current_store(&scope, c, |store| {
                     store.matching_documents(segment, &keys, c)
                 })?;
-                if marked & mask != *mask {
+                if marked & entry.mask != entry.mask {
                     return Ok(None);
                 }
             }
@@ -342,23 +367,31 @@ impl BoundFiles {
         {
             return Ok(None);
         }
-        let mut pending = BTreeMap::new();
-        let selected = self.select(scope, q, c, &mut |uri| {
-            // Conservatively charge each path plus tree slots, even at low occupancy.
-            let lease = self
-                .session
-                .rt
-                .budget
-                .reserve_spare(uri.len().saturating_add(512))?;
-            if pending.insert(uri.to_owned(), lease).is_some() {
-                return Err(Error::Invalid);
-            }
+        let Some(count) = scope.saved.members else {
+            return Ok(None);
+        };
+        self.check_query(scope, q, c)?;
+        let Some(keys) = q.proven_keys.filter(|k| !k.is_empty()) else {
+            return Ok(None);
+        };
+        let lease = self
+            .session
+            .rt
+            .budget
+            .reserve_spare(count.saturating_mul(std::mem::size_of::<(usize, u64)>()))?;
+        let mut docs = Vec::with_capacity(count);
+        self.matched(scope, keys, c, |doc, entry| {
+            let ranks = entry.ranks.as_ref().ok_or(Error::Invalid)?;
+            docs.push((ranks[(doc % 32) as usize], doc));
             Ok(())
         })?;
-        Ok(selected.then(|| ProjectionPlan {
+        docs.sort_unstable_by(|a, b| b.cmp(a));
+        self.check_query(scope, q, c)?;
+        Ok(Some(ProjectionPlan {
             binding: scope.binding.clone(),
             coverage: Arc::downgrade(&scope.saved),
-            pending: Some(pending),
+            pending: Some(PendingFiles { docs, lease }),
+            draft: 0,
         }))
     }
     pub(super) fn next_file(
@@ -385,16 +418,46 @@ impl BoundFiles {
             self.current_store(scope, c, |store| scope.verify(store))
         };
         check()?;
-        let more = if let Some((uri, _lease)) = pending.pop_first() {
-            let result = self.deliver(scope, &uri, c, visit);
+        let _scratch = self.session.rt.budget.reserve_spare(scope.saved.max_uri)?;
+        let saved = pending
+            .docs
+            .last()
+            .map(|&(_, doc)| {
+                self.current_store(scope, c, |store| {
+                    store.candidate_uri(doc, &scope.analysis.provider)
+                })
+            })
+            .transpose()?;
+        let draft = scope.drafts.get(plan.draft).map(|(uri, _)| uri.as_str());
+        // Sorted union. Equality consumes both paths and delivers only the draft.
+        let next = match (saved.as_deref(), draft) {
+            (Some(a), Some(b)) if b <= a => {
+                if a == b {
+                    pending.docs.pop();
+                }
+                plan.draft += 1;
+                Some(b)
+            }
+            (Some(a), _) => {
+                pending.docs.pop();
+                Some(a)
+            }
+            (None, Some(b)) => {
+                plan.draft += 1;
+                Some(b)
+            }
+            (None, None) => None,
+        };
+        if let Some(uri) = next {
+            check()?;
+            let result = self.deliver(scope, uri, c, visit);
             check()?;
             result?;
-            true
-        } else {
-            false
-        };
-        if pending.is_empty() {
-            pending = BTreeMap::new();
+        }
+        let more = next.is_some();
+        if pending.docs.is_empty() {
+            pending.docs = Vec::new();
+            pending.lease.reduce_to(0)?;
         }
         plan.pending = Some(pending);
         Ok(more)
@@ -407,22 +470,7 @@ impl BoundFiles {
         c: &Cancellation,
         visit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<bool> {
-        let check = || {
-            if c.cancelled() {
-                return Err(Error::Cancelled);
-            }
-            self.check(q.session)?;
-            self.current_store(scope, c, |store| scope.verify(store))
-        };
-        if c.cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if q.revision != self.revision
-            || !scope.binding.ptr_eq(&Arc::downgrade(&self.binding))
-            || q.analysis != &scope.analysis
-        {
-            return Err(Error::Stale);
-        }
+        let check = || self.check_query(scope, q, c);
         check()?;
         let Some(keys) = q.proven_keys.filter(|k| !k.is_empty()) else {
             return Ok(false);
@@ -450,7 +498,48 @@ impl BoundFiles {
             saved(uri)?;
         }
         let _scratch = self.session.rt.budget.reserve_spare(scope.saved.max_uri)?;
-        for (&segment, (allowed, _)) in &scope.saved.segments {
+        self.matched(scope, keys, c, |doc, _| {
+            let uri = self.current_store(scope, c, |store| {
+                store.candidate_uri(doc, &q.analysis.provider)
+            })?;
+            saved(&uri)
+        })?;
+        check()?;
+        Ok(true)
+    }
+    fn check_query(
+        &self,
+        scope: &CandidateScope,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+    ) -> Result<()> {
+        let check = || {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.check(q.session)?;
+            self.current_store(scope, c, |store| scope.verify(store))
+        };
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if q.revision != self.revision
+            || !scope.binding.ptr_eq(&Arc::downgrade(&self.binding))
+            || q.analysis != &scope.analysis
+        {
+            return Err(Error::Stale);
+        }
+        check()
+    }
+    fn matched(
+        &self,
+        scope: &CandidateScope,
+        keys: &[String],
+        c: &Cancellation,
+        mut emit: impl FnMut(u64, &Segment) -> Result<()>,
+    ) -> Result<()> {
+        for (&segment, entry) in &scope.saved.segments {
+            self.check(&self.session.id)?;
             let mut matches = 0;
             for group in keys.chunks(u32::BITS as usize) {
                 if c.cancelled() {
@@ -458,23 +547,22 @@ impl BoundFiles {
                 }
                 matches |= self.current_store(scope, c, |store| {
                     store.matching_documents(segment, group, c)
-                })? & *allowed;
+                })? & entry.mask;
             }
             while matches != 0 {
                 let doc = segment * 32 + u64::from(matches.trailing_zeros());
                 matches &= matches - 1;
-                let uri = self.current_store(scope, c, |store| {
-                    store.candidate_uri(doc, &q.analysis.provider)
-                })?;
-                saved(&uri)?;
+                emit(doc, entry)?;
             }
         }
-        check()?;
-        Ok(true)
+        Ok(())
     }
 }
 
 impl CandidateScope {
+    pub(super) fn partitioned(&self) -> bool {
+        self.saved.members.is_some()
+    }
     fn verify(&self, store: &Store) -> Result<()> {
         if self.data_version != store.data_version()? {
             return Err(Error::Stale);

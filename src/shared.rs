@@ -709,6 +709,9 @@ impl Session {
                     &hash.source,
                     results[*i].as_slice(),
                     hash.projection.as_ref().map(|p| p.keys.as_slice()),
+                    hash.projection
+                        .as_ref()
+                        .and_then(elastic::Projection::section),
                 )
             });
             if let Err(e) = store.save_rows(rows, cancel) {
@@ -857,6 +860,7 @@ impl Session {
                 &source,
                 facts.as_slice(),
                 projection.as_ref().map(|p| p.keys.as_slice()),
+                projection.as_ref().and_then(elastic::Projection::section),
             );
             if let Err(e) = store.save_rows([row], cancel) {
                 if e == Error::Cancelled {
@@ -1184,6 +1188,7 @@ impl BoundFiles {
                         &source,
                         data.as_slice(),
                         projection.as_ref().map(|p| p.keys.as_slice()),
+                        projection.as_ref().and_then(elastic::Projection::section),
                     )],
                     c,
                 ) {
@@ -1297,6 +1302,30 @@ impl BoundFiles {
 }
 impl HostServices for BoundFiles {
     #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_section(
+        &self,
+        session: &str,
+        id: &Analysis,
+        marker: &str,
+        c: &Cancellation,
+        role: &mut ProjectionClassifier<'_>,
+    ) -> Result<Option<CandidateScope>> {
+        if marker.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.calibrate(session, id, Some(marker), Some(role), true, c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn next_section(
+        &self,
+        scope: &CandidateScope,
+        plan: &mut ProjectionPlan,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        self.next_file(scope, plan, true, c, visit)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
     fn prepare_partition(
         &self,
         session: &str,
@@ -1308,7 +1337,7 @@ impl HostServices for BoundFiles {
         if marker.is_empty() {
             return Err(Error::Invalid);
         }
-        self.calibrate(session, id, Some(marker), Some(role), c)
+        self.calibrate(session, id, Some(marker), Some(role), false, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn plan_projection(
@@ -1328,7 +1357,7 @@ impl HostServices for BoundFiles {
         c: &Cancellation,
         visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
     ) -> Result<bool> {
-        self.next_file(scope, plan, c, visit)
+        self.next_file(scope, plan, false, c, visit)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn prepare_projection(
@@ -1341,7 +1370,7 @@ impl HostServices for BoundFiles {
         if marker.is_empty() {
             return Err(Error::Invalid);
         }
-        self.calibrate(session, id, Some(marker), None, c)
+        self.calibrate(session, id, Some(marker), None, false, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn visit_projected(
@@ -1370,7 +1399,7 @@ impl HostServices for BoundFiles {
         analysis: &Analysis,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
-        self.calibrate(session, analysis, None, None, c)
+        self.calibrate(session, analysis, None, None, false, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn visit_candidates(

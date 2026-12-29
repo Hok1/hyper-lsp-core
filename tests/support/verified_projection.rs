@@ -794,3 +794,249 @@ fn projection_order_survives_reverse_index_and_draft_mask() {
     );
     assert_eq!(got, [(path(0), false), (path(1), true), (path(2), false)]);
 }
+
+#[test]
+fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
+    let dir = CacheDir::new();
+    let pool = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
+    let id = key("compact");
+    rt.install_elastic(id.clone(), |_, _, _, w| {
+        w.candidate_keys(&[MARKER.into()])?;
+        w.candidate_section(MARKER, b"small")?;
+        w.append(&[7; 65536])
+    })
+    .unwrap();
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts_batch(
+        &(0..3)
+            .map(|i| s.view(&id, &path(i)).unwrap())
+            .collect::<Vec<_>>(),
+        &c,
+    )
+    .unwrap();
+    let h = s.handle_with_files(files.clone());
+    let p = h
+        .prepare_section("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    let pressure = pool.reserve(2_000_000 - pool.in_use() - 4096).unwrap();
+    let mut count = 0;
+    while h
+        .next_section(&p, &mut plan, &c, &mut |_, v| {
+            assert!(matches!(v, Projected::Saved(b"small")));
+            count += 1;
+            Ok(())
+        })
+        .expect("compact symbols should not require the 64 KiB unit")
+    {}
+    drop(pressure);
+    rt.apply(&[Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: path(1),
+            version: 2,
+        },
+        text: "new draft".into(),
+    }])
+    .unwrap();
+    let fresh = s.handle_with_files(files.clone());
+    let rebound = fresh.rebind_candidates("s", &p, &c).unwrap().unwrap();
+    let q = CandidateQuery {
+        revision: fresh.revision(),
+        ..q
+    };
+    let mut work = fresh
+        .plan_projection(&rebound, MARKER, q, &c)
+        .unwrap()
+        .unwrap();
+    let mut pos = 0;
+    while fresh
+        .next_section(&rebound, &mut work, &c, &mut |uri, v| {
+            assert_eq!(uri, path(pos));
+            assert_eq!(matches!(v, Projected::Draft), pos == 1);
+            pos += 1;
+            Ok(())
+        })
+        .unwrap()
+    {}
+    assert_eq!(pos, 3);
+    let mut work = fresh
+        .plan_projection(&rebound, MARKER, q, &c)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fresh.next_section(&rebound, &mut work, &c, &mut |_, _| {
+            files.epoch.store(0, Ordering::Release);
+            Ok(())
+        }),
+        Err(Error::Stale)
+    ));
+    assert_eq!(count, 3);
+    assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+}
+
+fn compact_fixture(rt: &Runtime, id: &Analysis) {
+    rt.install_elastic(id.clone(), |u, _, _, w| {
+        w.candidate_keys(&[MARKER.into()])?;
+        w.candidate_section(MARKER, u.as_bytes())?;
+        w.append(b"full")
+    })
+    .unwrap();
+}
+
+#[test]
+fn ignored_section_insert_rolls_back_the_group_and_revoke_clears_all() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("fixture");
+    compact_fixture(&rt, &id);
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts(&s.view(&id, &path(0)).unwrap(), &c).unwrap();
+    let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+    let check = |expected: usize| {
+        for name in [
+            "shared_facts_v1",
+            "candidate_doc",
+            "candidate_lookup",
+            "candidate_check",
+            "candidate_section",
+        ] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {name}"), [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+    };
+    check(1);
+    db.execute_batch("CREATE TRIGGER lose_tail BEFORE INSERT ON candidate_section WHEN (SELECT count(*) FROM candidate_section)=2 BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    let batch = || {
+        s.facts_batch(
+            &[
+                s.view(&id, &path(1)).unwrap(),
+                s.view(&id, &path(2)).unwrap(),
+            ],
+            &c,
+        )
+    };
+    assert!(batch().is_err());
+    check(1);
+    db.execute_batch("DROP TRIGGER lose_tail").unwrap();
+    batch().unwrap();
+    check(3);
+    let h = s.handle_with_files(three_files());
+    let p = h
+        .prepare_section("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    let mut wrong = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    assert!(matches!(
+        h.next_projected(&p, &mut wrong, &c, &mut |_, _| panic!()),
+        Err(Error::Stale)
+    ));
+    let full = h
+        .prepare_partition("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    let mut wrong = h.plan_projection(&full, MARKER, q, &c).unwrap().unwrap();
+    assert!(matches!(
+        h.next_section(&full, &mut wrong, &c, &mut |_, _| panic!()),
+        Err(Error::Stale)
+    ));
+    let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    assert!(
+        h.next_section(&p, &mut plan, &c, &mut |u, b| {
+            assert!(matches!(b,Projected::Saved(bytes) if bytes==u.as_bytes()));
+            Ok(())
+        })
+        .unwrap()
+    );
+    rt.try_revoke().unwrap();
+    assert!(
+        h.next_section(&p, &mut plan, &c, &mut |_, _| panic!())
+            .is_err()
+    );
+    check(0);
+}
+
+#[test]
+fn legacy_missing_corrupt_and_replaced_sections_cannot_assert_coverage() {
+    let c = Cancellation::default();
+    let dir = CacheDir::new();
+    for version in [1, 2, 3, 4, 5] {
+        let rt = dir.open();
+        let mut id = key("fixture");
+        id.version = version;
+        if version == 1 || version == 5 {
+            fixture(&rt, &id)
+        } else {
+            compact_fixture(&rt, &id)
+        }
+        let s = rt.session("s").unwrap();
+        rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+            .unwrap();
+        s.facts_batch(
+            &(0..3)
+                .map(|i| s.view(&id, &path(i)).unwrap())
+                .collect::<Vec<_>>(),
+            &c,
+        )
+        .unwrap();
+        let h = s.handle_with_files(three_files());
+        let prepare =
+            || h.prepare_section("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member));
+        let p = prepare().unwrap();
+        if version == 1 || version == 5 {
+            assert!(p.is_none());
+            continue;
+        }
+        let p = p.unwrap();
+        let q = CandidateQuery {
+            session: "s",
+            revision: h.revision(),
+            analysis: &id,
+            proven_keys: Some(&[MARKER.into()]),
+        };
+        let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+        let db = rusqlite::Connection::open(dir.0.join("index-v1.sqlite")).unwrap();
+        let fault = match version {
+            2 => "UPDATE candidate_section SET body=zeroblob(length(body))",
+            3 => "UPDATE candidate_section SET marker='different'",
+            _ => "DELETE FROM candidate_section",
+        };
+        assert_eq!(db.execute(fault, []).unwrap(), 3);
+        assert!(matches!(
+            h.next_section(&p, &mut plan, &c, &mut |_, _| panic!()),
+            Err(Error::Stale)
+        ));
+        assert!(prepare().unwrap().is_none());
+        assert!(
+            h.prepare_projection("s", &id, MARKER, &c)
+                .unwrap()
+                .is_some()
+        );
+    }
+}

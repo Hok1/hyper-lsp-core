@@ -11,7 +11,17 @@ pub(super) enum Extraction {
 pub(super) struct Projection {
     #[cfg_attr(not(all(windows, feature = "sqlite")), allow(dead_code))]
     pub(super) keys: Vec<String>,
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub(super) section: Option<(String, Vec<u8>, Lease)>,
     _lease: Lease,
+}
+#[cfg(all(windows, feature = "sqlite"))]
+impl Projection {
+    pub(super) fn section(&self) -> Option<(&str, &[u8])> {
+        self.section
+            .as_ref()
+            .map(|(m, b, _)| (m.as_str(), b.as_slice()))
+    }
 }
 /// One extraction. Scratch leases are independent of the returned payload.
 /// Reserve scratch before building temporary state and drop it when freed.
@@ -57,8 +67,32 @@ impl FactWriter<'_> {
         copy.dedup();
         **self.projection.as_mut().unwrap() = Some(Projection {
             keys: copy,
+            #[cfg(all(windows, feature = "sqlite"))]
+            section: None,
             _lease: lease,
         });
+        Ok(())
+    }
+    /// Attach one opaque, independently readable section after candidate_keys.
+    /// Its versioned completeness marker must be present in that sealed key set.
+    /// The caller leases its input; Core holds a separate copy until commit.
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn candidate_section(&mut self, marker: &str, bytes: &[u8]) -> Result<()> {
+        self.check()?;
+        if self.projection.is_none() {
+            return Ok(());
+        }
+        let lease = self.scratch(marker.len().saturating_add(bytes.len()))?;
+        let Some(p) = self.projection.as_deref_mut().and_then(Option::as_mut) else {
+            return self.fail(Error::Invalid);
+        };
+        if marker.is_empty()
+            || p.section.is_some()
+            || p.keys.binary_search_by(|k| k.as_str().cmp(marker)).is_err()
+        {
+            return self.fail(Error::Invalid);
+        }
+        p.section = Some((marker.to_owned(), bytes.to_vec(), lease));
         Ok(())
     }
     fn fail<T>(&mut self, error: Error) -> Result<T> {

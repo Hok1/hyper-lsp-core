@@ -61,6 +61,7 @@ type SavedRow<'a> = (
     &'a [u8; 32],
     &'a [u8],
     Option<&'a [String]>,
+    Option<(&'a str, &'a [u8])>,
 );
 impl Store {
     pub(crate) fn record(&mut self, error: Error) {
@@ -416,7 +417,7 @@ impl Store {
         cancel: &Cancellation,
     ) -> Result<()> {
         let mut checked = Vec::new();
-        for (id, uri, source, data, keys) in rows {
+        for (id, uri, source, data, keys, section) in rows {
             if cancel.cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -426,11 +427,13 @@ impl Store {
                 source,
                 data,
                 keys,
+                section,
                 self.checksum(id, uri, source, data)?,
             ));
         }
         let count = checked.len();
         let projected = checked.iter().any(|r| r.4.is_some());
+        let sections = checked.iter().any(|r| r.5.is_some());
         let page: u64 = if projected {
             self.index
                 .0
@@ -440,7 +443,13 @@ impl Store {
         };
         let growth = checked
             .iter()
-            .fold(0u64, |sum, (id, uri, _, data, keys, _)| {
+            .fold(0u64, |sum, (id, uri, _, data, keys, section, _)| {
+                let sum = if let Some((marker, bytes)) = section {
+                    let body = bytes.len().saturating_add(marker.len()) as u64;
+                    sum.saturating_add(body.saturating_add(page).saturating_mul(4))
+                } else {
+                    sum
+                };
                 let sum = keys.unwrap_or_default().iter().fold(sum, |n, k| {
                     // Both WITHOUT ROWID trees contain the key. A long
                     // entry can consume a separate overflow page in each.
@@ -473,9 +482,15 @@ impl Store {
                     DELETE FROM candidate_lookup WHERE id=(SELECT id FROM candidate_doc WHERE uri=OLD.uri AND provider=OLD.provider);
                     DELETE FROM candidate_doc WHERE uri=OLD.uri AND provider=OLD.provider; END;")?;
             }
+            if sections {
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS candidate_section(
+                  id INTEGER PRIMARY KEY, marker TEXT NOT NULL, body BLOB NOT NULL, checksum BLOB NOT NULL);
+                  CREATE TRIGGER IF NOT EXISTS expire_section AFTER DELETE ON candidate_doc BEGIN
+                  DELETE FROM candidate_section WHERE id=OLD.id; END;")?;
+            }
             let mut insert=tx.prepare_cached("INSERT OR REPLACE INTO shared_facts_v1(uri,provider,version,config,source,payload,checksum)
             VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
-            for (id, uri, source, data, keys, checksum) in checked {
+            for (id, uri, source, data, keys, section, checksum) in checked {
                 if cancel.cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -507,6 +522,17 @@ impl Store {
                         tx.prepare_cached("INSERT INTO candidate_check(id,seal) VALUES(?,?)")?
                             .execute(params![doc, seal.as_slice()])?,
                     )?;
+                    if let Some((marker, body)) = section {
+                        let hash = section_digest(&seal, source, marker, body)?;
+                        let mut insert_section=tx.prepare_cached(
+                            "INSERT INTO candidate_section(id,marker,body,checksum) VALUES(?,?,?,?)")?;
+                        require_insert(insert_section.execute(params![
+                            doc,
+                            marker,
+                            body,
+                            hash.as_slice()
+                        ])?)?;
+                    }
                 }
                 #[cfg(test)]
                 interruption::after_insert();
@@ -530,6 +556,51 @@ impl Store {
             .0
             .prepare_cached("PRAGMA data_version")?
             .query_row([], |r| r.get(0))?)
+    }
+    pub(crate) fn sections_available(&self) -> Result<bool> {
+        Ok(self.index.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type='table' AND name='candidate_section')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+    // No join to the full payload. The verified candidate seal already binds
+    // domain, analysis, URI, saved digest, payload checksum and all keys.
+    pub(crate) fn read_section(
+        &self,
+        budget: &Budget,
+        provider: &str,
+        uri: &str,
+        source: &[u8; 32],
+        marker: &str,
+    ) -> Result<Option<(Vec<u8>, Lease)>> {
+        let conn = &self.index.0;
+        let row = conn
+            .prepare_cached(
+                "SELECT d.id,length(s.body) FROM candidate_doc d JOIN candidate_section s USING(id)
+             WHERE d.uri=? AND d.provider=? AND s.marker=? AND typeof(s.body)='blob'",
+            )?
+            .query_row(params![uri, provider, marker], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, usize>(1)?))
+            })
+            .optional()?;
+        let Some((doc, n)) = row else { return Ok(None) };
+        let lease = budget.reserve_spare(n)?;
+        let row = conn.prepare_cached(
+            "SELECT c.seal,s.body,s.checksum FROM candidate_section s JOIN candidate_check c USING(id)
+             WHERE s.id=? AND s.marker=? AND typeof(s.body)='blob' AND length(s.body)=?
+             AND length(c.seal)=32 AND length(s.checksum)=32",
+        )?.query_row(params![doc,marker,n],|r|Ok((
+            r.get::<_,[u8;32]>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,[u8;32]>(2)?
+        ))).optional()?;
+        let Some((seal, bytes, expected)) = row else {
+            return Ok(None);
+        };
+        if section_digest(&seal, source, marker, &bytes)? != expected {
+            return Ok(None);
+        }
+        Ok(Some((bytes, lease)))
     }
     pub(crate) fn projections_available(&self) -> Result<bool> {
         Ok(self.index.0.query_row("SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('candidate_doc','candidate_lookup','candidate_check')",[],|r|r.get(0))?)
@@ -588,6 +659,14 @@ impl Store {
 // Recompute the exact ordered key set at calibration, not during each query.
 // Include the saved identity as well as the payload checksum. A #37 row
 // without a seal must stay in the unconditional set.
+fn section_digest(
+    seal: &[u8; 32],
+    source: &[u8; 32],
+    marker: &str,
+    body: &[u8],
+) -> Result<[u8; 32]> {
+    digest([*seal, *source, digest(marker.as_bytes())?, digest(body)?].as_flattened())
+}
 fn candidate_binding(
     domain: &[u8; 32],
     id: &Analysis,

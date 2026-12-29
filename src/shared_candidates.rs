@@ -59,6 +59,7 @@ struct SavedCoverage {
     epoch: Option<u64>,
     base_revision: u64,
     clean: bool,
+    section: bool,
     marker: Option<(String, Lease)>,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
@@ -102,6 +103,7 @@ impl BoundFiles {
         id: &Analysis,
         marker: Option<&str>,
         mut classify: Option<&mut ProjectionClassifier<'_>>,
+        section: bool,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
         if c.cancelled() {
@@ -124,7 +126,7 @@ impl BoundFiles {
             let Some(store) = state.store.as_ref() else {
                 return Ok(None);
             };
-            if !store.projections_available()? {
+            if !store.projections_available()? || (section && !store.sections_available()?) {
                 return Ok(None);
             }
             (
@@ -148,6 +150,7 @@ impl BoundFiles {
                 epoch: self.epoch,
                 base_revision,
                 clean: true,
+                section,
                 marker: None,
                 segments: BTreeMap::new(),
                 members: classify.is_some().then_some(0),
@@ -191,7 +194,22 @@ impl BoundFiles {
             };
             let doc = match source {
                 Some(hash) => self.current_store(&scope, c, |store| {
-                    store.projected_document(id, uri, &hash, c)
+                    let doc = store.projected_document(id, uri, &hash, c)?;
+                    if section
+                        && doc.is_some()
+                        && store
+                            .read_section(
+                                budget,
+                                &id.provider,
+                                uri,
+                                &hash,
+                                marker.ok_or(Error::Invalid)?,
+                            )?
+                            .is_none()
+                    {
+                        return Ok(None);
+                    }
+                    Ok(doc)
                 })?,
                 None => None,
             };
@@ -308,6 +326,9 @@ impl BoundFiles {
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
+        if scope.saved.section {
+            return Ok(false);
+        }
         if scope
             .saved
             .marker
@@ -341,9 +362,16 @@ impl BoundFiles {
         self.check(&self.session.id)?;
         let (bytes, _lease) = self.current_store(scope, c, |store| {
             scope.verify(store)?;
-            store
-                .probe(&rt.budget, &scope.analysis, uri, &stamp)?
-                .ok_or(Error::Unavailable)
+            if scope.saved.section {
+                let (marker, _) = scope.saved.marker.as_ref().ok_or(Error::Invalid)?;
+                store
+                    .read_section(&rt.budget, &scope.analysis.provider, uri, &stamp, marker)?
+                    .ok_or(Error::Unavailable)
+            } else {
+                store
+                    .probe(&rt.budget, &scope.analysis, uri, &stamp)?
+                    .ok_or(Error::Unavailable)
+            }
         })?;
         self.check(&self.session.id)?;
         self.current_store(scope, c, |store| scope.verify(store))?;
@@ -398,6 +426,7 @@ impl BoundFiles {
         &self,
         scope: &CandidateScope,
         plan: &mut ProjectionPlan,
+        section: bool,
         c: &Cancellation,
         visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
     ) -> Result<bool> {
@@ -408,7 +437,8 @@ impl BoundFiles {
             if c.cancelled() {
                 return Err(Error::Cancelled);
             }
-            if !plan.binding.ptr_eq(&Arc::downgrade(&self.binding))
+            if section != scope.saved.section
+                || !plan.binding.ptr_eq(&Arc::downgrade(&self.binding))
                 || !plan.binding.ptr_eq(&scope.binding)
                 || !plan.coverage.ptr_eq(&Arc::downgrade(&scope.saved))
             {

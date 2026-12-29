@@ -168,6 +168,30 @@ impl Drop for Lease {
     }
 }
 pub trait HostServices: Send + Sync {
+    /// Like prepare_partition, also verify the sealed independent section on
+    /// every member. No implied completeness for old rows without sections.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_section(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _marker: &str,
+        _c: &Cancellation,
+        _role: &mut crate::shared::ProjectionClassifier<'_>,
+    ) -> Result<Option<crate::shared::CandidateScope>> {
+        Ok(None)
+    }
+    /// Consume a plan from prepare_section. Saved borrows only section bytes.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn next_section(
+        &self,
+        _scope: &crate::shared::CandidateScope,
+        _plan: &mut crate::shared::ProjectionPlan,
+        _c: &Cancellation,
+        _visit: &mut dyn FnMut(&str, crate::shared::Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        Err(Error::Unavailable)
+    }
     /// Calibrate a single producer in a mixed inventory. Every path, including
     /// context, must have a trusted authorized digest. Unknown precludes proof.
     #[cfg(all(windows, feature = "sqlite"))]

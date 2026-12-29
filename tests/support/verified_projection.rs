@@ -803,6 +803,7 @@ fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
     let id = key("compact");
     rt.install_elastic(id.clone(), |_, _, _, w| {
         w.candidate_keys(&[MARKER.into()])?;
+        w.candidate_section(MARKER, b"small")?;
         w.append(&[7; 65536])
     })
     .unwrap();
@@ -820,7 +821,7 @@ fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
     .unwrap();
     let h = s.handle_with_files(files.clone());
     let p = h
-        .prepare_partition("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .prepare_section("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
         .unwrap()
         .unwrap();
     let q = CandidateQuery {
@@ -833,7 +834,7 @@ fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
     let _pressure = pool.reserve(2_000_000 - pool.in_use() - 4096).unwrap();
     let mut count = 0;
     while h
-        .next_projected(&p, &mut plan, &c, &mut |_, v| {
+        .next_section(&p, &mut plan, &c, &mut |_, v| {
             assert!(matches!(v, Projected::Saved(b"small")));
             count += 1;
             Ok(())

@@ -186,6 +186,7 @@ pub trait HostServices: Send + Sync {
     fn visit_projected(
         &self,
         _scope: &crate::shared::CandidateScope,
+        _marker: &str,
         _query: crate::shared::CandidateQuery<'_>,
         _c: &Cancellation,
         _visit: &mut dyn FnMut(&str, crate::shared::Projected<'_>) -> Result<()>,

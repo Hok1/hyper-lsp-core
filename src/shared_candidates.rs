@@ -31,7 +31,7 @@ struct SavedCoverage {
     epoch: Option<u64>,
     base_revision: u64,
     clean: bool,
-    projected: bool,
+    marker: Option<(String, Lease)>,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
     segments: BTreeMap<u64, (u32, Lease)>,
@@ -118,7 +118,7 @@ impl BoundFiles {
                 epoch: self.epoch,
                 base_revision,
                 clean: true,
-                projected: marker.is_some(),
+                marker: None,
                 segments: BTreeMap::new(),
                 unconditional: Vec::new(),
                 max_uri: 0,
@@ -162,6 +162,9 @@ impl BoundFiles {
                     Entry::Vacant(entry) => entry.insert((0, budget.reserve_spare(256)?)),
                 };
                 slot.0 |= 1 << (doc % 32);
+            } else if marker.is_some() {
+                // Never retain an inventory of holes for an unusable projection.
+                saved.clean = false;
             } else {
                 let charge =
                     budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;
@@ -177,7 +180,7 @@ impl BoundFiles {
             if !scope.saved.clean || !scope.saved.unconditional.is_empty() {
                 return Ok(None);
             }
-            let _lease = budget.reserve_spare(marker.len())?;
+            let lease = budget.reserve_spare(marker.len())?;
             let keys = [marker.to_owned()];
             for (&segment, (mask, _)) in &scope.saved.segments {
                 self.check(session)?;
@@ -190,6 +193,8 @@ impl BoundFiles {
             }
             self.check(session)?;
             self.current_store(&scope, c, |store| scope.verify(store))?;
+            let [name] = keys;
+            Arc::get_mut(&mut scope.saved).unwrap().marker = Some((name, lease));
         }
         Ok(Some(scope))
     }
@@ -241,11 +246,20 @@ impl BoundFiles {
     pub(super) fn project(
         &self,
         scope: &CandidateScope,
+        marker: &str,
         q: CandidateQuery<'_>,
         c: &Cancellation,
         visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
     ) -> Result<bool> {
-        if !scope.saved.projected {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if scope
+            .saved
+            .marker
+            .as_ref()
+            .is_none_or(|(name, _)| name != marker)
+        {
             return Ok(false);
         }
         let epoch = self.epoch.ok_or(Error::Stale)?;

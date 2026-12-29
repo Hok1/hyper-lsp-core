@@ -83,7 +83,8 @@ const STAMPS: [[u8; 32]; 2] = [
 #[test]
 fn verified_saved_hits_do_not_read_sources() {
     let dir = CacheDir::new();
-    let rt = dir.open();
+    let budget = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, budget.clone(), &dir.0, DISK).unwrap();
     let id = key("fixture");
     rt.install_elastic(id.clone(), |_, _, _, w| {
         w.candidate_keys(&[MARKER.into()])?;
@@ -106,7 +107,7 @@ fn verified_saved_hits_do_not_read_sources() {
     };
     let ordinary = h.prepare_candidates("s", &id, &c).unwrap().unwrap();
     assert!(
-        !h.visit_projected(&ordinary, q, &c, &mut |_, _| panic!())
+        !h.visit_projected(&ordinary, MARKER, q, &c, &mut |_, _| panic!())
             .unwrap()
     );
     assert!(
@@ -115,9 +116,13 @@ fn verified_saved_hits_do_not_read_sources() {
             .is_none()
     );
     let p = h.prepare_projection("s", &id, MARKER, &c).unwrap().unwrap();
+    assert!(
+        !h.visit_projected(&p, "different", q, &c, &mut |_, _| panic!())
+            .unwrap()
+    );
     let mut seen = 0;
     assert!(
-        h.visit_projected(&p, q, &c, &mut |uri, value| {
+        h.visit_projected(&p, MARKER, q, &c, &mut |uri, value| {
             assert_eq!(uri, u);
             assert!(matches!(value, Projected::Saved(b"opaque")));
             seen += 1;
@@ -126,6 +131,14 @@ fn verified_saved_hits_do_not_read_sources() {
         .unwrap()
     );
     assert_eq!(seen, 1);
+    let before = budget.in_use();
+    let pressure = budget.reserve(2_000_000 - before).unwrap();
+    assert!(
+        h.visit_projected(&p, MARKER, q, &c, &mut |_, _| panic!())
+            .is_err()
+    );
+    drop(pressure);
+    assert_eq!(budget.in_use(), before);
     let stopped = Cancellation::default();
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|threads| {
@@ -137,7 +150,7 @@ fn verified_saved_hits_do_not_read_sources() {
             barrier.wait();
         });
         assert!(matches!(
-            h.visit_projected(&p, q, &stopped, &mut |_, _| {
+            h.visit_projected(&p, MARKER, q, &stopped, &mut |_, _| {
                 barrier.wait();
                 barrier.wait();
                 Ok(())
@@ -145,9 +158,10 @@ fn verified_saved_hits_do_not_read_sources() {
             Err(Error::Cancelled)
         ));
     });
+    assert_eq!(budget.in_use(), before);
     rt.apply(&[save(&u, "😀Öbc\n😀Öbc")]).unwrap();
     assert!(matches!(
-        h.visit_projected(&p, q, &c, &mut |_, _| panic!()),
+        h.visit_projected(&p, MARKER, q, &c, &mut |_, _| panic!()),
         Err(Error::Stale)
     ));
     assert_eq!(
@@ -238,7 +252,7 @@ fn page<'a, const SIZE: usize>(
     let _lease = h.reserve((SIZE + 2) * (std::mem::size_of::<Hit>() + 128) + term.len())?;
     let mut heap = std::collections::BinaryHeap::with_capacity(SIZE + 1);
     let mut total = 0;
-    if !h.visit_projected(&p.0, q, c, &mut |u, value| {
+    if !h.visit_projected(&p.0, "sealed", q, c, &mut |u, value| {
         let _scratch = h.reserve(2048)?;
         let decoded: Vec<Row> = match value {
             Projected::Saved(data) => serde_json::from_slice(data).map_err(|_| Error::Invalid)?,
@@ -480,6 +494,50 @@ fn ready_reads_persisted_rows_without_source() {
             ));
             rt.revoke();
             assert!(page::<150>(&next, &reb, "Ä", 11, 0, None, &c).is_err());
+        }
+    }
+}
+
+#[test]
+fn unmarked_and_legacy_rows_require_rebuild_then_reopen_without_extraction() {
+    let dir = CacheDir::new();
+    let c = Cancellation::default();
+    let mut files = Inventory::new(0);
+    Arc::get_mut(&mut files).unwrap().total = 3;
+    for (version, reopen) in [(1, false), (2, false), (2, true)] {
+        let rt = dir.open();
+        let mut id = key("fixture");
+        id.version = version;
+        let before = rt.cache_stats().unwrap().hits;
+        rt.install_elastic(id.clone(), move |uri, _, _, w| {
+            if version == 2 || uri == path(0) {
+                w.candidate_keys(&[MARKER.into()])?;
+            } else if uri == path(1) {
+                w.candidate_keys(&[])?;
+            }
+            w.append(b"opaque")
+        })
+        .unwrap();
+        let s = rt.session("s").unwrap();
+        rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+            .unwrap();
+        s.facts_batch(
+            &(0..3)
+                .map(|i| s.view(&id, &path(i)).unwrap())
+                .collect::<Vec<_>>(),
+            &c,
+        )
+        .unwrap();
+        let h = s.handle_with_files(files.clone());
+        assert_eq!(
+            h.prepare_projection("s", &id, MARKER, &c)
+                .unwrap()
+                .is_some(),
+            version == 2
+        );
+        if reopen {
+            assert_eq!(rt.cache_stats().unwrap().hits - before, 3);
+            assert_eq!(rt.cache_stats().unwrap().writes, 0);
         }
     }
 }

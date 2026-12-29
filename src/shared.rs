@@ -1311,11 +1311,12 @@ impl HostServices for BoundFiles {
     fn visit_projected(
         &self,
         scope: &CandidateScope,
+        marker: &str,
         q: CandidateQuery<'_>,
         c: &Cancellation,
         visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
     ) -> Result<bool> {
-        self.project(scope, q, c, visit)
+        self.project(scope, marker, q, c, visit)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn rebind_candidates(

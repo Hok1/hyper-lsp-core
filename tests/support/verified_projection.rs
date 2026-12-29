@@ -794,3 +794,52 @@ fn projection_order_survives_reverse_index_and_draft_mask() {
     );
     assert_eq!(got, [(path(0), false), (path(1), true), (path(2), false)]);
 }
+
+#[test]
+fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
+    let dir = CacheDir::new();
+    let pool = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
+    let id = key("compact");
+    rt.install_elastic(id.clone(), |_, _, _, w| {
+        w.candidate_keys(&[MARKER.into()])?;
+        w.append(&[7; 65536])
+    })
+    .unwrap();
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts_batch(
+        &(0..3)
+            .map(|i| s.view(&id, &path(i)).unwrap())
+            .collect::<Vec<_>>(),
+        &c,
+    )
+    .unwrap();
+    let h = s.handle_with_files(files.clone());
+    let p = h
+        .prepare_partition("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    let _pressure = pool.reserve(2_000_000 - pool.in_use() - 4096).unwrap();
+    let mut count = 0;
+    while h
+        .next_projected(&p, &mut plan, &c, &mut |_, v| {
+            assert!(matches!(v, Projected::Saved(b"small")));
+            count += 1;
+            Ok(())
+        })
+        .expect("compact symbols should not require the 64 KiB unit")
+    {}
+    assert_eq!(count, 3);
+    assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+}

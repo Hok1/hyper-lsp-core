@@ -318,6 +318,23 @@ fn disk_pressure_keeps_live_facts_and_bounds_cache_leases() {
     rt.apply(&[save(X, "one file")]).unwrap();
     let s = rt.session("a").unwrap();
     let v = s.view(&p, X).unwrap();
+    let run = || s.facts_batch_diagnosed(std::slice::from_ref(&v), &Cancellation::default(), 1);
+    let foreground = budget.reserve(250000).unwrap();
+    assert!(matches!(
+        run(),
+        Err(BatchFailure {
+            stage: BatchStage::Prepare,
+            error: Error::BudgetExceeded
+        })
+    ));
+    drop(foreground);
+    assert!(matches!(
+        run(),
+        Err(BatchFailure {
+            stage: BatchStage::SqliteWrite,
+            error: Error::BudgetExceeded
+        })
+    ));
     let f = s.facts(&v, &Cancellation::default()).unwrap();
     assert_eq!(f.as_slice().len(), 210000);
     let stats = rt.cache_stats().unwrap();
@@ -2544,3 +2561,51 @@ mod candidate_scope;
 
 #[path = "support/verified_projection.rs"]
 mod verified_projection;
+
+#[test]
+fn foreground_lease_and_cancellation_leave_saved_epoch_retryable() {
+    let dir = CacheDir::new();
+    let pool = Arc::new(Budget::new(1_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
+    let id = key("retry");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    rt.install(id.clone(), 300_000, move |_, text, _| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(text.as_bytes().to_vec())
+    })
+    .unwrap();
+    rt.apply(&[save(X, "old"), save(Y, "new")]).unwrap();
+    let s = rt.session("a").unwrap();
+    let views = [s.view(&id, X).unwrap(), s.view(&id, Y).unwrap()];
+    let c = Cancellation::default();
+    s.facts_batch_diagnosed(&views[..1], &c, 1).unwrap();
+    let saved = s.facts(&views[0], &c).unwrap();
+    let foreground = pool.admit(250_000).unwrap();
+    assert!(matches!(
+        s.facts_batch_diagnosed(&views, &c, 1),
+        Err(BatchFailure {
+            stage: BatchStage::Prepare,
+            error: Error::BudgetExceeded
+        })
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    drop(foreground);
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert!(matches!(
+        s.facts_batch_diagnosed(&views, &cancelled, 1),
+        Err(BatchFailure {
+            error: Error::Cancelled,
+            ..
+        })
+    ));
+    let ready = s.facts_batch_diagnosed(&views, &c, 1).unwrap();
+    assert!(Arc::ptr_eq(&saved, &ready[0]));
+    assert_eq!(ready[1].as_slice(), b"new");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(rt.cache_stats().unwrap().writes, 2);
+    drop((ready, saved, s, rt));
+    assert_eq!(pool.in_use(), 0);
+}

@@ -2,6 +2,7 @@
 //! The runtime serializes publication with changes in session authority.
 use super::Index;
 use crate::digest::digest;
+use crate::shared::BatchStage;
 use crate::{Budget, Cancellation, Error, Lease, Result, shared::Analysis};
 use rusqlite::{OptionalExtension, ffi, params};
 use std::{
@@ -416,6 +417,14 @@ impl Store {
         rows: impl IntoIterator<Item = SavedRow<'a>>,
         cancel: &Cancellation,
     ) -> Result<()> {
+        self.save_rows_diagnosed(rows, cancel, &mut BatchStage::Prepare)
+    }
+    pub(crate) fn save_rows_diagnosed<'a>(
+        &mut self,
+        rows: impl IntoIterator<Item = SavedRow<'a>>,
+        cancel: &Cancellation,
+        stage: &mut BatchStage,
+    ) -> Result<()> {
         let mut checked = Vec::new();
         for (id, uri, source, data, keys, section) in rows {
             if cancel.cancelled() {
@@ -463,7 +472,9 @@ impl Store {
                 sum.saturating_add((bytes as u64).saturating_mul(2))
                     .saturating_add(256 << 10)
             });
+        *stage = BatchStage::DiskAdmission;
         let _claim = self.admit(growth)?;
+        *stage = BatchStage::SqliteWrite;
         let tx = self.index.0.transaction()?;
         {
             if projected {

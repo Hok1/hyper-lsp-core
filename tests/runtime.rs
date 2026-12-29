@@ -115,3 +115,19 @@ fn desktop_can_observe_lease_pressure_without_retaining_tasks() {
     assert_eq!(budget.peak(), 80);
     assert_eq!(budget.denials(), 1);
 }
+
+#[test]
+fn contention_allows_retry_and_only_impossible_requests_exceed_capacity() {
+    use hyper_lsp_core::{AdmissionFailure, Budget};
+    let pool = Budget::new(100);
+    let foreground = pool.admit(60).unwrap();
+    assert!(matches!(pool.admit(50), Err(AdmissionFailure::Busy)));
+    assert!(matches!(
+        pool.admit(101),
+        Err(AdmissionFailure::ExceedsCapacity)
+    ));
+    assert_eq!(pool.in_use(), 60);
+    drop(foreground);
+    drop(pool.admit(100).unwrap());
+    assert_eq!(pool.in_use(), 0);
+}

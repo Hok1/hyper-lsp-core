@@ -77,3 +77,12 @@ Windows 在上述构建后执行 `./examples/measure.ps1` 和 `./examples/privat
 `samplesMsBytes` 记录启动后毫秒数和该进程的 Private Working Set 字节数，约每 25 ms 采样，可能漏掉短峰。`results` 包含各阶段时间、事务数、租约峰值和磁盘采样。三类合成数据使用同一个流式编码器，包含测试框架与夹具开销，未加载实际语言分析器、Desktop 或 WebView2。请单独验收 Desktop 进程树的匹配基线增量。
 
 同一进程接着让三个分析回调同时申请并实际填充 1、2、3 MB 缓冲区，保持 250 ms 后分别验证单路取消、整组撤权，最后保留 250 ms 观察窗口。测试内时间从测试函数开始计算，外部采样从进程启动后计算，两者有启动偏差。观察窗口只用于短时采样，不代表长期闲置或无泄漏证明。
+
+## 后台续建与资源诊断
+
+Desktop 为所有项目和语言注入同一个 Arc<Budget>。按十进制 200 MB 验收，并保留 100 MB 对照。Core 只限制显式租约，进程树实际新增峰值另测。不能把单个文件的大小或估算倍数当作能力上限。
+
+- 宿主可在分配前调用 Budget::admit(bytes)。成功返回实际租约，持有至资源释放，已有租约不要重复记账。Busy 表示本次申请未获满足，释放批次、让前台完成后重试。ExceedsCapacity 仅证明单次申请超过整个池。语言提取器在构建语法树前用 FactWriter::scratch 预留实际并存工作区，输出使用 reserve_output 或 append。只给输出记账无法限制解析器内部峰值。
+- 后台调用 Session::facts_batch_diagnosed(views, cancel, workers)。失败不计本批新增覆盖。按原错误处理取消、撤权、过期和其他失败。Prepare 阶段的 BudgetExceeded 先缩批，释放可回收资源并排除其他并发占用，再独立重试。无法确认独占时仍按暂时竞争处理。
+- DiskAdmission 的 BudgetExceeded 表示磁盘余量、回滚保护或页数设置未获准。SqliteWrite 的 BudgetExceeded 表示 SQLite 报满，可能达到连接页数上限，也可能是卷空间不足。两者都不能隔离源文件。停止后台写，保留有效事实，恢复空间后用当前授权和新鲜视图重试。CacheStats.last_error 是历史信息，不能替代本次结果。
+- 仅在独立尝试仍确实无法分析时，由宿主记录工作树、授权、分析身份、文件摘要及预算条件下的缺口。条件变化须重试。前台内存结果不能算作落盘，失效时通过 Runtime::invalidate 指定受影响的分析器与 URI，重新取得 View。缺口影响查询时明确 Partial，引用不全必须提示，禁止执行不完整的全局重命名。

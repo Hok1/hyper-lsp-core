@@ -141,6 +141,13 @@ fn low_space_refuses_the_whole_batch_and_keeps_live_answers() {
         let before = rt.cache_stats().unwrap();
         PRETEND.set(Some(floor + 1));
         assert!(matches!(
+            session.facts_batch_diagnosed(&views, &c, 1),
+            Err(crate::shared::BatchFailure {
+                stage: crate::shared::BatchStage::DiskAdmission,
+                error: Error::BudgetExceeded
+            })
+        ));
+        assert!(matches!(
             session.facts_batch(&views, &c),
             Err(Error::BudgetExceeded)
         ));

@@ -168,6 +168,42 @@ impl Drop for Lease {
     }
 }
 pub trait HostServices: Send + Sync {
+    /// Calibrate a single producer in a mixed inventory. Every path, including
+    /// context, must have a trusted authorized digest. Unknown precludes proof.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_partition(
+        &self,
+        _session: &str,
+        _analysis: &crate::shared::Analysis,
+        _marker: &str,
+        _c: &Cancellation,
+        _role: &mut crate::shared::Classify<'_>,
+    ) -> Result<Option<crate::shared::CandidateScope>> {
+        Ok(None)
+    }
+    /// Freeze URI order for one query. None requires full resolution.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn plan_projection(
+        &self,
+        _scope: &crate::shared::CandidateScope,
+        _marker: &str,
+        _query: crate::shared::CandidateQuery<'_>,
+        _c: &Cancellation,
+    ) -> Result<Option<crate::shared::ProjectionPlan>> {
+        Ok(None)
+    }
+    /// True delivers one file, false means exhausted. Drop all pending output
+    /// on error. Never resume under another request, scope or binding.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn next_projected(
+        &self,
+        _scope: &crate::shared::CandidateScope,
+        _plan: &mut crate::shared::ProjectionPlan,
+        _c: &Cancellation,
+        _visit: &mut dyn FnMut(&str, crate::shared::Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        Err(Error::Unavailable)
+    }
     /// Verify a clean trusted inventory and a versioned provider completeness
     /// marker on every sealed file. None requires normal authorized resolution.
     #[cfg(all(windows, feature = "sqlite"))]

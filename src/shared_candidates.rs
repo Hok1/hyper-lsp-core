@@ -15,6 +15,24 @@ pub enum Projected<'a> {
     Saved(&'a [u8]),
     Draft,
 }
+/// Only the provider can prove which files contribute to this operation.
+pub enum ProjectionRole {
+    /// Requires a sealed projection under this analyzer.
+    Member,
+    /// Proven non-producing for this partition and its semantic effects
+    /// accounted for at this digest. Cannot be inferred from an extension.
+    VerifiedContext,
+    /// Missing or uncertain coverage requires full resolution.
+    Unknown,
+}
+pub type Classify<'a> = dyn FnMut(&str, [u8; 32]) -> Result<ProjectionRole> + 'a;
+
+/// Single-use ordered work list; contains no source or decoded result.
+pub struct ProjectionPlan {
+    binding: Weak<()>,
+    coverage: Weak<SavedCoverage>,
+    pending: Option<BTreeMap<String, Lease>>,
+}
 pub struct CandidateScope {
     binding: Weak<()>,
     analysis: Analysis,
@@ -72,6 +90,7 @@ impl BoundFiles {
         session: &str,
         id: &Analysis,
         marker: Option<&str>,
+        mut classify: Option<&mut Classify<'_>>,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
         if c.cancelled() {
@@ -144,6 +163,16 @@ impl BoundFiles {
                         }
                         Ok(_) | Err(Error::Missing) => {}
                         Err(e) => return Err(e),
+                    }
+                }
+                if let (Some(role), Some(hash)) = (classify.as_mut(), stamp) {
+                    match role(uri, hash)? {
+                        ProjectionRole::Member => {}
+                        ProjectionRole::VerifiedContext => return Ok(()),
+                        ProjectionRole::Unknown => {
+                            saved.clean = false;
+                            return Ok(());
+                        }
                     }
                 }
                 stamp
@@ -262,31 +291,113 @@ impl BoundFiles {
         {
             return Ok(false);
         }
+        self.select(scope, q, c, &mut |uri| self.deliver(scope, uri, c, visit))
+    }
+    fn deliver(
+        &self,
+        scope: &CandidateScope,
+        uri: &str,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<()> {
         let epoch = self.epoch.ok_or(Error::Stale)?;
         let rt = &self.session.rt;
-        self.select(scope, q, c, &mut |uri| {
-            rt.host.check(uri)?;
-            if scope
-                .drafts
-                .binary_search_by(|(path, _)| path.as_str().cmp(uri))
-                .is_ok()
-            {
-                return visit(uri, Projected::Draft);
+        rt.host.check(uri)?;
+        if scope
+            .drafts
+            .binary_search_by(|(path, _)| path.as_str().cmp(uri))
+            .is_ok()
+        {
+            return visit(uri, Projected::Draft);
+        }
+        let stamp = self
+            .observe(self.files.authorized_digest(uri, epoch))?
+            .ok_or(Error::Unavailable)?;
+        self.check(&self.session.id)?;
+        let (bytes, _lease) = self.current_store(scope, c, |store| {
+            scope.verify(store)?;
+            store
+                .probe(&rt.budget, &scope.analysis, uri, &stamp)?
+                .ok_or(Error::Unavailable)
+        })?;
+        self.check(&self.session.id)?;
+        self.current_store(scope, c, |store| scope.verify(store))?;
+        visit(uri, Projected::Saved(&bytes))
+    }
+    pub(super) fn plan(
+        &self,
+        scope: &CandidateScope,
+        marker: &str,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+    ) -> Result<Option<ProjectionPlan>> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if scope
+            .saved
+            .marker
+            .as_ref()
+            .is_none_or(|(name, _)| name != marker)
+        {
+            return Ok(None);
+        }
+        let mut pending = BTreeMap::new();
+        let selected = self.select(scope, q, c, &mut |uri| {
+            // Conservatively charge each path plus tree slots, even at low occupancy.
+            let lease = self
+                .session
+                .rt
+                .budget
+                .reserve_spare(uri.len().saturating_add(512))?;
+            if pending.insert(uri.to_owned(), lease).is_some() {
+                return Err(Error::Invalid);
             }
-            let stamp = self
-                .observe(self.files.authorized_digest(uri, epoch))?
-                .ok_or(Error::Unavailable)?;
-            self.check(q.session)?;
-            let (bytes, _lease) = self.current_store(scope, c, |store| {
-                scope.verify(store)?;
-                store
-                    .probe(&rt.budget, q.analysis, uri, &stamp)?
-                    .ok_or(Error::Unavailable)
-            })?;
-            self.check(q.session)?;
-            self.current_store(scope, c, |store| scope.verify(store))?;
-            visit(uri, Projected::Saved(&bytes))
-        })
+            Ok(())
+        })?;
+        Ok(selected.then(|| ProjectionPlan {
+            binding: scope.binding.clone(),
+            coverage: Arc::downgrade(&scope.saved),
+            pending: Some(pending),
+        }))
+    }
+    pub(super) fn next_file(
+        &self,
+        scope: &CandidateScope,
+        plan: &mut ProjectionPlan,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        // Take ownership before any check. Errors poison the continuation and
+        // release all remaining leases, including cancellation during a callback.
+        let mut pending = plan.pending.take().ok_or(Error::Stale)?;
+        let check = || {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !plan.binding.ptr_eq(&Arc::downgrade(&self.binding))
+                || !plan.binding.ptr_eq(&scope.binding)
+                || !plan.coverage.ptr_eq(&Arc::downgrade(&scope.saved))
+            {
+                return Err(Error::Stale);
+            }
+            self.check(&self.session.id)?;
+            self.current_store(scope, c, |store| scope.verify(store))
+        };
+        check()?;
+        let more = if let Some((uri, _lease)) = pending.pop_first() {
+            let result = self.deliver(scope, &uri, c, visit);
+            check()?;
+            result?;
+            true
+        } else {
+            false
+        };
+        if pending.is_empty() {
+            pending = BTreeMap::new();
+        }
+        plan.pending = Some(pending);
+        Ok(more)
     }
 
     pub(super) fn select(

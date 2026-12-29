@@ -176,5 +176,15 @@
     "boundary": "rebind_fences_attachment_inventory_cancellation_and_saved_mutation",
     "path": "src/host.rs",
     "statement": "budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;"
+  },
+  {
+    "rule": "ordered-candidate-uri",
+    "scope": "optional one-pass ordered plan",
+    "unit": "bytes per pending path excluding URI text",
+    "basis": "Charge tree allocation and lease metadata, including a sparse node",
+    "effect": "Insufficient spare budget rejects the plan for full fallback, never limits results",
+    "boundary": "projection_order_survives_reverse_index_and_draft_mask",
+    "path": "src/shared_candidates.rs",
+    "statement": ".reserve_spare(uri.len().saturating_add(512))?;"
   }
 ]

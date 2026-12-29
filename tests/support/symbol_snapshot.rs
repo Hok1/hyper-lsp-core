@@ -102,12 +102,20 @@ fn bind(s: &Arc<Session>, f: &Arc<Inventory>) -> BoundFiles {
 
 // Prototype only. This callback requires explicit, current read entitlement in
 // addition to a trusted digest. The fixture Inventory enforces both together.
-fn consume(h: &BoundFiles, p: &CandidateScope, u: &str, c: &Cancellation) -> Result<Vec<Row>> {
+struct Decoded {
+    rows: Vec<Row>,
+    _scratch: Lease,
+}
+fn consume(h: &BoundFiles, p: &CandidateScope, u: &str, c: &Cancellation) -> Result<Decoded> {
     h.check("s")?;
     let rt = &h.session.rt;
     rt.host.check(u)?;
     if rt.host.has_overlay("s", u) {
-        return Ok(rows(&h.read("s", u)?.text));
+        let _scratch = h.reserve(1024)?;
+        return Ok(Decoded {
+            rows: rows(&h.read("s", u)?.text),
+            _scratch,
+        });
     }
     let stamp = h.files.confirmed_digest(u)?.ok_or(Error::Unavailable)?;
     h.check("s")?;
@@ -129,7 +137,10 @@ fn consume(h: &BoundFiles, p: &CandidateScope, u: &str, c: &Cancellation) -> Res
     };
     h.check("s")?;
     let _scratch = h.reserve(payload.len() * 4)?;
-    serde_json::from_slice(&payload).map_err(|_| Error::Invalid)
+    Ok(Decoded {
+        rows: serde_json::from_slice(&payload).map_err(|_| Error::Invalid)?,
+        _scratch,
+    })
 }
 struct Ready(CandidateScope);
 fn ready(h: &BoundFiles, id: &Analysis, c: &Cancellation) -> Result<Ready> {
@@ -163,6 +174,7 @@ struct Cursor<'a> {
     p: &'a Ready,
     term: String,
     ticket: u64,
+    size: usize,
     offset: usize,
     last: Hit,
 }
@@ -172,7 +184,7 @@ struct Page<'a> {
     total: usize,
     _lease: Lease,
 }
-fn page<'a>(
+fn page<'a, const SIZE: usize>(
     h: &BoundFiles,
     p: &'a Ready,
     term: &str,
@@ -185,7 +197,11 @@ fn page<'a>(
         return Err(Error::Cancelled);
     }
     if after.map_or(offset != 0, |a| {
-        !std::ptr::eq(a.p, p) || a.term != term || a.offset != offset || a.ticket != ticket
+        !std::ptr::eq(a.p, p)
+            || a.term != term
+            || a.offset != offset
+            || a.ticket != ticket
+            || a.size != SIZE
     }) {
         return Err(Error::Stale);
     }
@@ -197,12 +213,13 @@ fn page<'a>(
         analysis: &p.0.analysis,
         proven_keys: Some(&[format!("s:{ch}")]),
     };
-    const SIZE: usize = 150;
+
     let _lease = h.reserve((SIZE + 2) * (std::mem::size_of::<Hit>() + 128) + term.len())?;
     let mut heap = std::collections::BinaryHeap::with_capacity(SIZE + 1);
     let mut total = 0;
     if !h.select(&p.0, q, c, &mut |u| {
-        for r in consume(h, &p.0, u, c)? {
+        let decoded = consume(h, &p.0, u, c)?;
+        for r in decoded.rows {
             if c.cancelled() {
                 return Err(Error::Cancelled);
             }
@@ -228,6 +245,7 @@ fn page<'a>(
         p,
         term: term.into(),
         ticket,
+        size: SIZE,
         offset,
         last: rows.last().unwrap().clone(),
     });
@@ -323,7 +341,7 @@ fn ready_reads_persisted_rows_without_source() {
             let mut seen = 0;
             loop {
                 let t = std::time::Instant::now();
-                let w = page(&h, &p, "äB", 7, seen, cursor.as_ref(), &c).unwrap();
+                let w = page::<150>(&h, &p, "äB", 7, seen, cursor.as_ref(), &c).unwrap();
                 times.push(t.elapsed());
                 assert_eq!(w.total, TAIL * 2);
                 for (uri, range, display, kind) in w.rows {
@@ -356,20 +374,42 @@ fn ready_reads_persisted_rows_without_source() {
                 stats.database_bytes,
                 budget.peak()
             );
-            let first = page(&h, &p, "Ä", 8, 0, None, &c).unwrap();
+            // Model 100-row provider windows independently of 150-row host windows.
+            let mut provider_token = None;
+            let mut pos = 0;
+            let mut windows = Vec::new();
+            loop {
+                let w = page::<100>(&h, &p, "äB", 12, pos, provider_token.as_ref(), &c).unwrap();
+                windows.push(w.rows.len());
+                for row in w.rows {
+                    assert_eq!(row.0, path(n + pos / 2));
+                    assert_eq!(row.1.start.line, (pos % 2) as u32);
+                    pos += 1;
+                }
+                provider_token = w.next;
+                if provider_token.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(windows, [100, 100, 100, 100, 56]);
+            let first = page::<150>(&h, &p, "Ä", 8, 0, None, &c).unwrap();
             assert_eq!(first.total, 456);
             let token = first.next.as_ref();
+            assert!(matches!(
+                page::<100>(&h, &p, "Ä", 8, 150, token, &c),
+                Err(Error::Stale)
+            ));
             for (term, ticket, offset) in [("Ä", 8, 300), ("Ä", 7, 150), ("ä", 8, 150)] {
                 assert!(matches!(
-                    page(&h, &p, term, ticket, offset, token, &c),
+                    page::<150>(&h, &p, term, ticket, offset, token, &c),
                     Err(Error::Stale)
                 ));
             }
-            assert_eq!(page(&h, &p, "äX", 9, 0, None, &c).unwrap().total, 0);
+            assert_eq!(page::<150>(&h, &p, "äX", 9, 0, None, &c).unwrap().total, 0);
             let stop = Cancellation::default();
             stop.cancel();
             assert!(matches!(
-                page(&h, &p, "Ä", 8, 150, token, &stop),
+                page::<150>(&h, &p, "Ä", 8, 150, token, &stop),
                 Err(Error::Cancelled)
             ));
             assert_eq!(files.visits.load(Ordering::Relaxed), n + TAIL);
@@ -388,25 +428,25 @@ fn ready_reads_persisted_rows_without_source() {
             let next = bind(&s, &files);
             let reb = Ready(next.rebind("s", &p.0, &c).unwrap().unwrap());
             assert!(matches!(
-                page(&next, &reb, "Ä", 8, 150, token, &c),
+                page::<150>(&next, &reb, "Ä", 8, 150, token, &c),
                 Err(Error::Stale)
             ));
-            let draft = page(&next, &reb, "ä", 10, 0, None, &c).unwrap();
+            let draft = page::<150>(&next, &reb, "ä", 10, 0, None, &c).unwrap();
             assert_eq!(draft.total, 456);
             assert_eq!(draft.rows[0].0, path(0));
             assert_eq!(draft.rows[1].0, path(n + 1));
             files.deny.store(true, Ordering::Release);
             assert!(matches!(
-                page(&next, &reb, "Ä", 11, 0, None, &c),
+                page::<150>(&next, &reb, "Ä", 11, 0, None, &c),
                 Err(Error::Denied)
             ));
             files.epoch.store(0, Ordering::Release);
             assert!(matches!(
-                page(&next, &reb, "Ä", 11, 0, None, &c),
+                page::<150>(&next, &reb, "Ä", 11, 0, None, &c),
                 Err(Error::Stale)
             ));
             rt.revoke();
-            assert!(page(&next, &reb, "Ä", 11, 0, None, &c).is_err());
+            assert!(page::<150>(&next, &reb, "Ä", 11, 0, None, &c).is_err());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

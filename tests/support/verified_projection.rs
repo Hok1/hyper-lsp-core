@@ -844,3 +844,125 @@ fn compact_delivery_fits_when_the_full_unit_cannot_be_leased() {
     assert_eq!(count, 3);
     assert_eq!(files.reads.load(Ordering::Relaxed), 0);
 }
+
+// One-off disposable storage replay. Only aggregate sizes are known. The
+// segment distribution excluding the largest is deliberately uniform.
+#[test]
+fn disposable_occupancy() {
+    const N: usize = 12509;
+    const MAX: usize = 125477;
+    const REST: usize = 8942271 - MAX;
+    let len = |i: usize| {
+        if i == 0 {
+            MAX
+        } else {
+            REST / (N - 1) + usize::from(i <= REST % (N - 1))
+        }
+    };
+    let mut baseline = 0;
+    for sections in [false, true] {
+        let dir = CacheDir::new();
+        let files = Inventory::new(N - TAIL);
+        let pool = Arc::new(Budget::new(100_000_000));
+        let id = key("compact");
+        let c = Cancellation::default();
+        for build in [true, false] {
+            let rt = Runtime::open_managed(SCOPE, ROOT, pool.clone(), &dir.0, 3 << 30).unwrap();
+            rt.install_elastic(id.clone(), move |u, _, _, w| {
+                assert!(build);
+                let i: usize = u.strip_prefix(ROOT).unwrap().parse().unwrap();
+                w.candidate_keys(&[MARKER.into()])?;
+                if sections {
+                    let n = len(i);
+                    let _lease = w.scratch(n)?;
+                    w.candidate_section(MARKER, &vec![13; n])?;
+                }
+                w.append(&[1; 48])
+            })
+            .unwrap();
+            let s = rt.session("s").unwrap();
+            if build {
+                for start in (0..N).step_by(32) {
+                    let batch = (start..N.min(start + 32)).map(path).collect::<Vec<_>>();
+                    rt.apply(
+                        &batch
+                            .iter()
+                            .map(|u| save(u, files.text(u).unwrap()))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                    s.facts_batch(
+                        &batch
+                            .iter()
+                            .map(|u| s.view(&id, u).unwrap())
+                            .collect::<Vec<_>>(),
+                        &c,
+                    )
+                    .unwrap();
+                    rt.release_saved(
+                        &s,
+                        s.revision(),
+                        &batch.iter().map(String::as_str).collect::<Vec<_>>(),
+                        &c,
+                    )
+                    .unwrap();
+                }
+                let stats = rt.cache_stats().unwrap();
+                assert_eq!(stats.writes, N as u64);
+                if !sections {
+                    baseline = stats.database_bytes;
+                }
+                println!(
+                    "OCC sections={sections} bytes={} delta={} peak={}",
+                    stats.database_bytes,
+                    stats.database_bytes - baseline,
+                    pool.peak()
+                );
+            } else {
+                let h = s.handle_with_files(files.clone());
+                let t = std::time::Instant::now();
+                let p = h
+                    .prepare_section("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+                    .unwrap();
+                assert_eq!(p.is_some(), sections);
+                if let Some(p) = p {
+                    let calibration = t.elapsed();
+                    let q = CandidateQuery {
+                        session: "s",
+                        revision: h.revision(),
+                        analysis: &id,
+                        proven_keys: Some(&[MARKER.into()]),
+                    };
+                    let t = std::time::Instant::now();
+                    let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+                    let mut bytes = 0;
+                    let mut count = 0;
+                    let mut first = None;
+                    while h
+                        .next_section(&p, &mut plan, &c, &mut |u, v| {
+                            assert_eq!(u, path(count));
+                            let Projected::Saved(data) = v else { panic!() };
+                            assert_eq!(data.len(), len(count));
+                            bytes += data.len();
+                            count += 1;
+                            if count == 150 {
+                                first = Some(t.elapsed())
+                            }
+                            Ok(())
+                        })
+                        .unwrap()
+                    {}
+                    assert_eq!(count, N);
+                    assert_eq!(bytes, 8942271);
+                    assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+                    assert_eq!(rt.cache_stats().unwrap().hits, 0);
+                    println!(
+                        "OCC calibration={calibration:?} first={first:?} all={:?} count={count} bytes={bytes} peak={} full_hits=0 reads=0",
+                        t.elapsed(),
+                        pool.peak()
+                    );
+                }
+            }
+        }
+    }
+}

@@ -297,6 +297,7 @@ fn page<'a, const SIZE: usize>(
 }
 #[test]
 fn ready_reads_persisted_rows_without_source() {
+    const NAMES: &str = "names/v1/fixture";
     for n in [100, 10000] {
         let dir = CacheDir::new();
         {
@@ -311,14 +312,17 @@ fn ready_reads_persisted_rows_without_source() {
             };
             rt.install_elastic(id.clone(), |_, text, _, w| {
                 let r = rows(text);
-                let mut keys = vec!["sealed".to_string()];
+                let mut keys = vec!["sealed".to_string(), NAMES.into()];
                 for item in &r {
+                    keys.push(format!("{NAMES}:{}", item.matched.to_lowercase()));
                     for ch in item.matched.to_lowercase().chars() {
                         keys.push(format!("s:{ch}"));
                     }
                 }
                 w.candidate_keys(&keys)?;
-                w.append(&serde_json::to_vec(&r).unwrap())
+                let encoded = serde_json::to_vec(&r).unwrap();
+                w.candidate_section(NAMES, &encoded)?;
+                w.append(&encoded)
             })
             .unwrap();
             let s = rt.session("s").unwrap();
@@ -515,6 +519,53 @@ fn ready_reads_persisted_rows_without_source() {
                 println!(
                     "ORDER term={term} noise={n} pages={pages} matches={total} plan={planned:?} first={:?} tail={last:?} hits={hits} reads=0 plan_charge={charged}",
                     first.unwrap()
+                );
+            }
+            let section = h
+                .prepare_section("s", &id, NAMES, &c, &mut |_, _| Ok(ProjectionRole::Member))
+                .unwrap()
+                .unwrap();
+            let visits = files.visits.load(Ordering::Acquire);
+            for (term, expected, start) in [("äb", TAIL, n), ("o", n, 0), ("absent", 0, 0)] {
+                let query = CandidateQuery {
+                    session: "s",
+                    revision: h.revision(),
+                    analysis: &id,
+                    proven_keys: Some(&[term.into()]),
+                };
+                let used = budget.in_use();
+                let t = std::time::Instant::now();
+                let mut plan = h.plan_names(&section, NAMES, query, &c).unwrap().unwrap();
+                let mut count = 0;
+                let mut matches = 0;
+                let mut first = None;
+                while h
+                    .next_section(&section, &mut plan, &c, &mut |uri, value| {
+                        let Projected::Saved(bytes) = value else {
+                            panic!()
+                        };
+                        assert_eq!(uri, path(start + count));
+                        let decls: Vec<Row> = serde_json::from_slice(bytes).unwrap();
+                        for row in decls {
+                            assert!(row.matched.to_lowercase().contains(term));
+                            matches += 1;
+                            if matches == 150 {
+                                first = Some(t.elapsed());
+                            }
+                        }
+                        count += 1;
+                        Ok(())
+                    })
+                    .unwrap()
+                {}
+                assert_eq!(count, expected);
+                assert_eq!(matches, if term == "äb" { 456 } else { expected });
+                assert_eq!(budget.in_use(), used);
+                assert_eq!(files.visits.load(Ordering::Acquire), visits);
+                assert_eq!(files.reads.load(Ordering::Acquire), 0);
+                println!(
+                    "NAMES noise={n} term={term} docs={count} matches={matches} first150={first:?} full={:?} reads=0",
+                    t.elapsed()
                 );
             }
             let edit = |uri: String, text: &str| Change::Edit {

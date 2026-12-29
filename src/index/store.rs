@@ -622,6 +622,39 @@ impl Store {
         let actual = projection_digest(&self.index.0, doc, binding, cancel)?;
         Ok((actual == expected && doc > 0).then_some(doc as u64))
     }
+    // BINARY order puts all marker:name keys in [marker:, marker;).
+    // Borrow each name from SQLite. No facts or sections are decoded here.
+    pub(crate) fn matching_names(
+        &self,
+        segment: u64,
+        marker: &str,
+        terms: &[String],
+        cancel: &Cancellation,
+    ) -> Result<u32> {
+        let mut stmt=self.index.0.prepare_cached(
+            "SELECT k,id FROM candidate_lookup WHERE segment=?1 AND k >= (?2 || ':') AND k < (?2 || ';')"
+        )?;
+        let mut rows = stmt.query(params![segment, marker])?;
+        let mut mask = 0;
+        while let Some(row) = rows.next()? {
+            if cancel.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let key = row.get_ref(0)?.as_str().map_err(|_| Error::Invalid)?;
+            let name = key
+                .strip_prefix(marker)
+                .and_then(|v| v.strip_prefix(':'))
+                .ok_or(Error::Invalid)?;
+            if terms.iter().any(|term| name.contains(term)) {
+                let id = row.get::<_, u64>(1)?;
+                if id / u64::from(u32::BITS) != segment {
+                    return Err(Error::Invalid);
+                }
+                mask |= 1u32 << (id % u64::from(u32::BITS));
+            }
+        }
+        Ok(mask)
+    }
     pub(crate) fn matching_documents(
         &self,
         segment: u64,

@@ -359,9 +359,11 @@ fn ready_reads_persisted_rows_without_source() {
 
             let t = std::time::Instant::now();
             let p = Ready(
-                h.prepare_projection("s", &id, "sealed", &c)
-                    .unwrap()
-                    .unwrap(),
+                h.prepare_partition("s", &id, "sealed", &c, &mut |_, _| {
+                    Ok(ProjectionRole::Member)
+                })
+                .unwrap()
+                .unwrap(),
                 id.clone(),
             );
             let calibration = t.elapsed();
@@ -458,6 +460,63 @@ fn ready_reads_persisted_rows_without_source() {
                     t.elapsed()
                 );
             }
+            for (term, expected) in [("äB", 456), ("O", n)] {
+                let keys = [format!("s:{}", term.to_lowercase().chars().next().unwrap())];
+                let q = CandidateQuery {
+                    session: "s",
+                    revision: h.revision(),
+                    analysis: &id,
+                    proven_keys: Some(&keys),
+                };
+                let before = rt.cache_stats().unwrap().hits;
+                let used = budget.in_use();
+                let t = std::time::Instant::now();
+                let mut plan = h.plan_projection(&p.0, "sealed", q, &c).unwrap().unwrap();
+                let planned = t.elapsed();
+                let charged = budget.in_use() - used;
+                let mut total = 0;
+                let mut first = None;
+                let mut last = t.elapsed();
+                let mut pages = 0;
+                while h
+                    .next_projected(&p.0, &mut plan, &c, &mut |uri, value| {
+                        let Projected::Saved(bytes) = value else {
+                            panic!()
+                        };
+                        let _lease = h.reserve(2048)?;
+                        let rows: Vec<Row> = serde_json::from_slice(bytes).unwrap();
+                        for row in rows {
+                            assert!(row.matched.to_lowercase().contains(&term.to_lowercase()));
+                            let (file, line) = if term == "O" {
+                                (total, 0)
+                            } else {
+                                (n + total / 2, total % 2)
+                            };
+                            assert_eq!(uri, path(file));
+                            assert_eq!(row.range.start.line, line as u32);
+                            total += 1;
+                            if total.is_multiple_of(150) || total == expected {
+                                let now = t.elapsed();
+                                first.get_or_insert(now);
+                                pages += 1;
+                                last = now;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                {}
+                assert_eq!(total, expected);
+                assert_eq!(pages, expected.div_ceil(150));
+                assert_eq!(budget.in_use(), used);
+                let hits = rt.cache_stats().unwrap().hits - before;
+                assert_eq!(hits, if term == "O" { n as u64 } else { TAIL as u64 });
+                assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+                println!(
+                    "ORDER term={term} noise={n} pages={pages} matches={total} plan={planned:?} first={:?} tail={last:?} hits={hits} reads=0 plan_charge={charged}",
+                    first.unwrap()
+                );
+            }
             let edit = |uri: String, text: &str| Change::Edit {
                 session: "s".into(),
                 document: Document { uri, version: 2 },
@@ -540,4 +599,198 @@ fn unmarked_and_legacy_rows_require_rebuild_then_reopen_without_extraction() {
             assert_eq!(rt.cache_stats().unwrap().writes, 0);
         }
     }
+}
+
+fn three_files() -> Arc<Inventory> {
+    let mut files = Inventory::new(0);
+    Arc::get_mut(&mut files).unwrap().total = 3;
+    files
+}
+fn fixture(rt: &Runtime, id: &Analysis) {
+    rt.install_elastic(id.clone(), |_, _, _, w| {
+        w.candidate_keys(&[MARKER.into()])?;
+        w.append(b"payload")
+    })
+    .unwrap();
+}
+#[test]
+fn mixed_authorized_inventory_requires_explicit_context_proof() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("source");
+    let other = key("mapper");
+    fixture(&rt, &id);
+    fixture(&rt, &other);
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    // 0 source, 1 separate mapper, 2 project configuration without symbols.
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts_batch(
+        &[
+            s.view(&id, &path(0)).unwrap(),
+            s.view(&other, &path(1)).unwrap(),
+        ],
+        &c,
+    )
+    .unwrap();
+    let h = s.handle_with_files(files.clone());
+    assert!(
+        h.prepare_projection("s", &id, MARKER, &c)
+            .unwrap()
+            .is_none()
+    );
+    use ProjectionRole::*;
+    for role in [Member, Unknown] {
+        let mut choice = Some(role);
+        assert!(
+            h.prepare_partition("s", &id, MARKER, &c, &mut |u, _| Ok(if u == path(0) {
+                Member
+            } else if u == path(1) {
+                choice.take().unwrap()
+            } else {
+                VerifiedContext
+            }))
+            .unwrap()
+            .is_none()
+        );
+    }
+    let mut checked = 0;
+    let p = h
+        .prepare_partition("s", &id, MARKER, &c, &mut |u, hash| {
+            assert_eq!(hash, STAMPS[1]);
+            checked += 1;
+            Ok(if u == path(0) {
+                Member
+            } else {
+                VerifiedContext
+            })
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(checked, 3);
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    // A mapper may be context here but a necessary input for another operation.
+    let refs = CandidateQuery {
+        proven_keys: Some(&["references".into()]),
+        ..q
+    };
+    let mut visited = Vec::new();
+    assert!(
+        !h.visit_candidates(&p, refs, &c, &mut |u| {
+            visited.push(u.to_owned());
+            Ok(())
+        })
+        .unwrap(),
+        "unmarked consumer must not inherit partition exclusions"
+    );
+    assert!(visited.is_empty());
+    let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    assert!(
+        h.next_projected(&p, &mut plan, &c, &mut |u, _| {
+            assert_eq!(u, path(0));
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert!(
+        !h.next_projected(&p, &mut plan, &c, &mut |_, _| panic!())
+            .unwrap()
+    );
+    assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+    rt.apply(&[save(&path(2), "😀Öbc\n😀Öbc")]).unwrap();
+    assert!(matches!(
+        h.next_projected(&p, &mut plan, &c, &mut |_, _| panic!()),
+        Err(Error::Stale)
+    ));
+    assert!(
+        s.handle_with_files(files)
+            .rebind_candidates("s", &p, &c)
+            .unwrap()
+            .is_none()
+    );
+}
+#[test]
+fn projection_order_survives_reverse_index_and_draft_mask() {
+    let dir = CacheDir::new();
+    let pool = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
+    let id = key("source");
+    fixture(&rt, &id);
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    for i in (0..3).rev() {
+        s.facts(&s.view(&id, &path(i)).unwrap(), &c).unwrap();
+    }
+    let p = s
+        .handle_with_files(files.clone())
+        .prepare_partition("s", &id, MARKER, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    rt.apply(&[Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: path(1),
+            version: 2,
+        },
+        text: "draft".into(),
+    }])
+    .unwrap();
+    let h = s.handle_with_files(files);
+    let p = h.rebind_candidates("s", &p, &c).unwrap().unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    let mut got = vec![];
+    let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    while h
+        .next_projected(&p, &mut plan, &c, &mut |u, v| {
+            got.push((u.to_owned(), matches!(v, Projected::Draft)));
+            Ok(())
+        })
+        .unwrap()
+    {}
+    let before = pool.in_use();
+    let pressure = pool.reserve(2_000_000 - before).unwrap();
+    assert!(
+        !h.next_projected(&p, &mut plan, &c, &mut |_, _| panic!())
+            .unwrap()
+    );
+    assert!(matches!(
+        h.plan_projection(&p, MARKER, q, &c),
+        Err(Error::BudgetExceeded)
+    ));
+    drop(pressure);
+    let mut abandoned = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
+    let stop = Cancellation::default();
+    assert!(matches!(
+        h.next_projected(&p, &mut abandoned, &stop, &mut |_, _| {
+            stop.cancel();
+            Ok(())
+        }),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        h.next_projected(&p, &mut abandoned, &c, &mut |_, _| panic!()),
+        Err(Error::Stale)
+    ));
+    assert_eq!(pool.in_use(), before);
+    rt.revoke();
+    assert!(
+        h.next_projected(&p, &mut plan, &c, &mut |_, _| panic!())
+            .is_err()
+    );
+    assert_eq!(got, [(path(0), false), (path(1), true), (path(2), false)]);
 }

@@ -176,5 +176,25 @@
     "boundary": "rebind_fences_attachment_inventory_cancellation_and_saved_mutation",
     "path": "src/host.rs",
     "statement": "budget.reserve_spare(uri.len() + std::mem::size_of::<(String, Lease)>() * 4)?;"
+  },
+  {
+    "rule": "ordered-candidate-ranks",
+    "scope": "optional one-pass ordered plan",
+    "unit": "bytes per occupied segment",
+    "basis": "Original 256-byte segment charge plus 32 usize ranks for ordered partitions on Windows x64",
+    "effect": "Insufficient spare budget rejects the plan for full fallback, never limits results",
+    "boundary": "projection_order_survives_reverse_index_and_draft_mask",
+    "path": "src/shared_candidates.rs",
+    "statement": "let bytes = if saved.members.is_some() { 512 } else { 256 };"
+  },
+  {
+    "rule": "ordered-plan-invalidation",
+    "scope": "owned one-pass projection continuation",
+    "unit": "plan",
+    "basis": "Transfer pending work so errors release leases before returning",
+    "effect": "Failed plans are stale and cannot resume with a skipped file",
+    "boundary": "projection_order_survives_reverse_index_and_draft_mask",
+    "path": "src/shared_candidates.rs",
+    "statement": "let mut pending = plan.pending.take().ok_or(Error::Stale)?;"
   }
 ]

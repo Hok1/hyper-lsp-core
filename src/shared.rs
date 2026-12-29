@@ -29,7 +29,9 @@ mod elastic;
 #[path = "shared_parallel.rs"]
 mod parallel;
 #[cfg(all(windows, feature = "sqlite"))]
-pub use candidates::{CandidateQuery, CandidateScope, Projected};
+pub use candidates::{
+    CandidateQuery, CandidateScope, Projected, ProjectionClassifier, ProjectionPlan, ProjectionRole,
+};
 use elastic::Extraction;
 #[cfg(all(windows, feature = "sqlite"))]
 struct Pending {
@@ -1295,6 +1297,40 @@ impl BoundFiles {
 }
 impl HostServices for BoundFiles {
     #[cfg(all(windows, feature = "sqlite"))]
+    fn prepare_partition(
+        &self,
+        session: &str,
+        id: &Analysis,
+        marker: &str,
+        c: &Cancellation,
+        role: &mut ProjectionClassifier<'_>,
+    ) -> Result<Option<CandidateScope>> {
+        if marker.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.calibrate(session, id, Some(marker), Some(role), c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn plan_projection(
+        &self,
+        scope: &CandidateScope,
+        marker: &str,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+    ) -> Result<Option<ProjectionPlan>> {
+        self.plan(scope, marker, q, c)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn next_projected(
+        &self,
+        scope: &CandidateScope,
+        plan: &mut ProjectionPlan,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        self.next_file(scope, plan, c, visit)
+    }
+    #[cfg(all(windows, feature = "sqlite"))]
     fn prepare_projection(
         &self,
         session: &str,
@@ -1305,7 +1341,7 @@ impl HostServices for BoundFiles {
         if marker.is_empty() {
             return Err(Error::Invalid);
         }
-        self.calibrate(session, id, Some(marker), c)
+        self.calibrate(session, id, Some(marker), None, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn visit_projected(
@@ -1334,7 +1370,7 @@ impl HostServices for BoundFiles {
         analysis: &Analysis,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
-        self.calibrate(session, analysis, None, c)
+        self.calibrate(session, analysis, None, None, c)
     }
     #[cfg(all(windows, feature = "sqlite"))]
     fn visit_candidates(
@@ -1344,6 +1380,12 @@ impl HostServices for BoundFiles {
         c: &Cancellation,
         visit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<bool> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if scope.partitioned() {
+            return Ok(false);
+        }
         self.select(scope, query, c, visit)
     }
     #[cfg(all(windows, feature = "sqlite"))]

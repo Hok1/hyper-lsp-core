@@ -15,6 +15,34 @@ pub enum Projected<'a> {
     Saved(&'a [u8]),
     Draft,
 }
+/// Only the provider can prove which files contribute to this operation.
+pub enum ProjectionRole {
+    /// Requires a sealed projection under this analyzer.
+    Member,
+    /// Proven non-producing for this partition and its semantic effects
+    /// accounted for at this digest. Cannot be inferred from an extension.
+    VerifiedContext,
+    /// Missing or uncertain coverage requires full resolution.
+    Unknown,
+}
+pub type ProjectionClassifier<'a> = dyn FnMut(&str, [u8; 32]) -> Result<ProjectionRole> + 'a;
+
+/// Single-use ordered work list; contains no source or decoded result.
+pub struct ProjectionPlan {
+    binding: Weak<()>,
+    coverage: Weak<SavedCoverage>,
+    pending: Option<PendingFiles>,
+    draft: usize,
+}
+struct PendingFiles {
+    docs: Vec<(usize, u64)>,
+    lease: Lease,
+}
+struct Segment {
+    mask: u32,
+    ranks: Option<Box<[usize; 32]>>,
+    _lease: Lease,
+}
 pub struct CandidateScope {
     binding: Weak<()>,
     analysis: Analysis,
@@ -34,7 +62,8 @@ struct SavedCoverage {
     marker: Option<(String, Lease)>,
     // An id is meaningful only in this generation. Keep one bitmap per
     // occupied physical segment, never an unscoped list of database paths.
-    segments: BTreeMap<u64, (u32, Lease)>,
+    segments: BTreeMap<u64, Segment>,
+    members: Option<usize>,
     unconditional: Vec<(String, Lease)>,
     max_uri: usize,
 }
@@ -72,6 +101,7 @@ impl BoundFiles {
         session: &str,
         id: &Analysis,
         marker: Option<&str>,
+        mut classify: Option<&mut ProjectionClassifier<'_>>,
         c: &Cancellation,
     ) -> Result<Option<CandidateScope>> {
         if c.cancelled() {
@@ -120,6 +150,7 @@ impl BoundFiles {
                 clean: true,
                 marker: None,
                 segments: BTreeMap::new(),
+                members: classify.is_some().then_some(0),
                 unconditional: Vec::new(),
                 max_uri: 0,
             }),
@@ -146,6 +177,16 @@ impl BoundFiles {
                         Err(e) => return Err(e),
                     }
                 }
+                if let (Some(role), Some(hash)) = (classify.as_mut(), stamp) {
+                    match role(uri, hash)? {
+                        ProjectionRole::Member => {}
+                        ProjectionRole::VerifiedContext => return Ok(()),
+                        ProjectionRole::Unknown => {
+                            saved.clean = false;
+                            return Ok(());
+                        }
+                    }
+                }
                 stamp
             };
             let doc = match source {
@@ -159,9 +200,22 @@ impl BoundFiles {
                 use std::collections::btree_map::Entry;
                 let slot = match saved.segments.entry(doc / 32) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert((0, budget.reserve_spare(256)?)),
+                    Entry::Vacant(entry) => {
+                        let bytes = if saved.members.is_some() { 512 } else { 256 };
+                        let lease = budget.reserve_spare(bytes)?;
+                        entry.insert(Segment {
+                            mask: 0,
+                            ranks: saved.members.map(|_| Box::new([0; 32])),
+                            _lease: lease,
+                        })
+                    }
                 };
-                slot.0 |= 1 << (doc % 32);
+                if let (Some(rank), Some(ranks)) = (&mut saved.members, &mut slot.ranks) {
+                    // visit_files merges all inputs in strictly increasing URI order.
+                    ranks[(doc % 32) as usize] = *rank;
+                    *rank += 1;
+                }
+                slot.mask |= 1 << (doc % 32);
             } else if marker.is_some() {
                 // Never retain an inventory of holes for an unusable projection.
                 saved.clean = false;
@@ -182,12 +236,12 @@ impl BoundFiles {
             }
             let lease = budget.reserve_spare(marker.len())?;
             let keys = [marker.to_owned()];
-            for (&segment, (mask, _)) in &scope.saved.segments {
+            for (&segment, entry) in &scope.saved.segments {
                 self.check(session)?;
                 let marked = self.current_store(&scope, c, |store| {
                     store.matching_documents(segment, &keys, c)
                 })?;
-                if marked & mask != *mask {
+                if marked & entry.mask != entry.mask {
                     return Ok(None);
                 }
             }
@@ -262,31 +316,155 @@ impl BoundFiles {
         {
             return Ok(false);
         }
+        self.select(scope, q, c, &mut |uri| self.deliver(scope, uri, c, visit))
+    }
+    fn deliver(
+        &self,
+        scope: &CandidateScope,
+        uri: &str,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<()> {
         let epoch = self.epoch.ok_or(Error::Stale)?;
         let rt = &self.session.rt;
-        self.select(scope, q, c, &mut |uri| {
-            rt.host.check(uri)?;
-            if scope
-                .drafts
-                .binary_search_by(|(path, _)| path.as_str().cmp(uri))
-                .is_ok()
-            {
-                return visit(uri, Projected::Draft);
+        rt.host.check(uri)?;
+        if scope
+            .drafts
+            .binary_search_by(|(path, _)| path.as_str().cmp(uri))
+            .is_ok()
+        {
+            return visit(uri, Projected::Draft);
+        }
+        let stamp = self
+            .observe(self.files.authorized_digest(uri, epoch))?
+            .ok_or(Error::Unavailable)?;
+        self.check(&self.session.id)?;
+        let (bytes, _lease) = self.current_store(scope, c, |store| {
+            scope.verify(store)?;
+            store
+                .probe(&rt.budget, &scope.analysis, uri, &stamp)?
+                .ok_or(Error::Unavailable)
+        })?;
+        self.check(&self.session.id)?;
+        self.current_store(scope, c, |store| scope.verify(store))?;
+        visit(uri, Projected::Saved(&bytes))
+    }
+    pub(super) fn plan(
+        &self,
+        scope: &CandidateScope,
+        marker: &str,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+    ) -> Result<Option<ProjectionPlan>> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if scope
+            .saved
+            .marker
+            .as_ref()
+            .is_none_or(|(name, _)| name != marker)
+        {
+            return Ok(None);
+        }
+        let Some(count) = scope.saved.members else {
+            return Ok(None);
+        };
+        self.check_query(scope, q, c)?;
+        let Some(keys) = q.proven_keys.filter(|k| !k.is_empty()) else {
+            return Ok(None);
+        };
+        let lease = self
+            .session
+            .rt
+            .budget
+            .reserve_spare(count.saturating_mul(std::mem::size_of::<(usize, u64)>()))?;
+        let mut docs = Vec::with_capacity(count);
+        self.matched(scope, keys, c, |doc, entry| {
+            let ranks = entry.ranks.as_ref().ok_or(Error::Invalid)?;
+            docs.push((ranks[(doc % 32) as usize], doc));
+            Ok(())
+        })?;
+        docs.sort_unstable_by(|a, b| b.cmp(a));
+        self.check_query(scope, q, c)?;
+        Ok(Some(ProjectionPlan {
+            binding: scope.binding.clone(),
+            coverage: Arc::downgrade(&scope.saved),
+            pending: Some(PendingFiles { docs, lease }),
+            draft: 0,
+        }))
+    }
+    pub(super) fn next_file(
+        &self,
+        scope: &CandidateScope,
+        plan: &mut ProjectionPlan,
+        c: &Cancellation,
+        visit: &mut dyn FnMut(&str, Projected<'_>) -> Result<()>,
+    ) -> Result<bool> {
+        // Take ownership before any check. Errors poison the continuation and
+        // release all remaining leases, including cancellation during a callback.
+        let mut pending = plan.pending.take().ok_or(Error::Stale)?;
+        let check = || {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
             }
-            let stamp = self
-                .observe(self.files.authorized_digest(uri, epoch))?
-                .ok_or(Error::Unavailable)?;
-            self.check(q.session)?;
-            let (bytes, _lease) = self.current_store(scope, c, |store| {
-                scope.verify(store)?;
-                store
-                    .probe(&rt.budget, q.analysis, uri, &stamp)?
-                    .ok_or(Error::Unavailable)
-            })?;
-            self.check(q.session)?;
-            self.current_store(scope, c, |store| scope.verify(store))?;
-            visit(uri, Projected::Saved(&bytes))
-        })
+            if !plan.binding.ptr_eq(&Arc::downgrade(&self.binding))
+                || !plan.binding.ptr_eq(&scope.binding)
+                || !plan.coverage.ptr_eq(&Arc::downgrade(&scope.saved))
+            {
+                return Err(Error::Stale);
+            }
+            self.check(&self.session.id)?;
+            self.current_store(scope, c, |store| scope.verify(store))
+        };
+        check()?;
+        let _scratch = if pending.docs.is_empty() {
+            None
+        } else {
+            Some(self.session.rt.budget.reserve_spare(scope.saved.max_uri)?)
+        };
+        let saved = pending
+            .docs
+            .last()
+            .map(|&(_, doc)| {
+                self.current_store(scope, c, |store| {
+                    store.candidate_uri(doc, &scope.analysis.provider)
+                })
+            })
+            .transpose()?;
+        let draft = scope.drafts.get(plan.draft).map(|(uri, _)| uri.as_str());
+        // Sorted union. Equality consumes both paths and delivers only the draft.
+        let next = match (saved.as_deref(), draft) {
+            (Some(a), Some(b)) if b <= a => {
+                if a == b {
+                    pending.docs.pop();
+                }
+                plan.draft += 1;
+                Some(b)
+            }
+            (Some(a), _) => {
+                pending.docs.pop();
+                Some(a)
+            }
+            (None, Some(b)) => {
+                plan.draft += 1;
+                Some(b)
+            }
+            (None, None) => None,
+        };
+        if let Some(uri) = next {
+            check()?;
+            let result = self.deliver(scope, uri, c, visit);
+            check()?;
+            result?;
+        }
+        let more = next.is_some();
+        if pending.docs.is_empty() {
+            pending.docs = Vec::new();
+            pending.lease.reduce_to(0)?;
+        }
+        plan.pending = Some(pending);
+        Ok(more)
     }
 
     pub(super) fn select(
@@ -296,22 +474,7 @@ impl BoundFiles {
         c: &Cancellation,
         visit: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<bool> {
-        let check = || {
-            if c.cancelled() {
-                return Err(Error::Cancelled);
-            }
-            self.check(q.session)?;
-            self.current_store(scope, c, |store| scope.verify(store))
-        };
-        if c.cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if q.revision != self.revision
-            || !scope.binding.ptr_eq(&Arc::downgrade(&self.binding))
-            || q.analysis != &scope.analysis
-        {
-            return Err(Error::Stale);
-        }
+        let check = || self.check_query(scope, q, c);
         check()?;
         let Some(keys) = q.proven_keys.filter(|k| !k.is_empty()) else {
             return Ok(false);
@@ -339,7 +502,42 @@ impl BoundFiles {
             saved(uri)?;
         }
         let _scratch = self.session.rt.budget.reserve_spare(scope.saved.max_uri)?;
-        for (&segment, (allowed, _)) in &scope.saved.segments {
+        self.matched(scope, keys, c, |doc, _| {
+            let uri = self.current_store(scope, c, |store| {
+                store.candidate_uri(doc, &q.analysis.provider)
+            })?;
+            saved(&uri)
+        })?;
+        check()?;
+        Ok(true)
+    }
+    fn check_query(
+        &self,
+        scope: &CandidateScope,
+        q: CandidateQuery<'_>,
+        c: &Cancellation,
+    ) -> Result<()> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if q.revision != self.revision
+            || !scope.binding.ptr_eq(&Arc::downgrade(&self.binding))
+            || q.analysis != &scope.analysis
+        {
+            return Err(Error::Stale);
+        }
+        self.check(q.session)?;
+        self.current_store(scope, c, |store| scope.verify(store))
+    }
+    fn matched(
+        &self,
+        scope: &CandidateScope,
+        keys: &[String],
+        c: &Cancellation,
+        mut emit: impl FnMut(u64, &Segment) -> Result<()>,
+    ) -> Result<()> {
+        for (&segment, entry) in &scope.saved.segments {
+            self.check(&self.session.id)?;
             let mut matches = 0;
             for group in keys.chunks(u32::BITS as usize) {
                 if c.cancelled() {
@@ -347,23 +545,22 @@ impl BoundFiles {
                 }
                 matches |= self.current_store(scope, c, |store| {
                     store.matching_documents(segment, group, c)
-                })? & *allowed;
+                })? & entry.mask;
             }
             while matches != 0 {
                 let doc = segment * 32 + u64::from(matches.trailing_zeros());
                 matches &= matches - 1;
-                let uri = self.current_store(scope, c, |store| {
-                    store.candidate_uri(doc, &q.analysis.provider)
-                })?;
-                saved(&uri)?;
+                emit(doc, entry)?;
             }
         }
-        check()?;
-        Ok(true)
+        Ok(())
     }
 }
 
 impl CandidateScope {
+    pub(super) fn partitioned(&self) -> bool {
+        self.saved.members.is_some()
+    }
     fn verify(&self, store: &Store) -> Result<()> {
         if self.data_version != store.data_version()? {
             return Err(Error::Stale);

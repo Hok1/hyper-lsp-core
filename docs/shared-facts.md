@@ -161,3 +161,17 @@ let scope = h.rebind_candidates(session_id, &previous, &cancel)?;
 4. 回调在运行时锁外执行，仅暂存。true 表示遍历成功。false、None、租约或缓存不可用时丢弃暂存，执行完整授权路径，不能宣称空集或 Ready。取消、撤权和 Stale 拒绝交付。语言与宿主按原规则绑定请求、版本、清单、会话、查询、排序、页大小及相邻偏移，最终复验后交付。候选证明不可替代用户打开文件时的目标核验。
 
 复验用 cargo test --offline --locked --all-features --test persisted_facts verified_projection -- --show-output。测试 Provider 用单字符召回和有界页面模拟两个独立窗口，实际范围、组合排序与 Desktop 响应仍需各消费方验证。
+
+### 混合清单与有序消费（可选，Windows SQLite）
+
+此路径复用同一保存事实、候选键和密封事务。原有 prepare_projection 与 visit_projected 保持原行为。旧宿主不支持以下能力时走完整授权求解。没有新的 H1 字段或数据库。
+
+1. 在干净可信绑定上调用 `h.prepare_partition(session, &analysis, marker, &cancel, &mut classify)`。回调接收 URI 与已授权的保存态 SHA-256。调用方需基于完整工程模型、分析版本、操作和输入摘要证明每项角色。全是本分析器输入时可全部返回 Member。
+   - `ProjectionRole::Member` 要求相同分析身份、完整载荷和密封标记。缺任一证据均无分区证明。
+   - `VerifiedContext` 表示当前分区不产生该文件的结果，且其语义影响已经按本摘要纳入求解。例如经验证的 Cargo 清单或 Maven 工程模型。另一生产者有结果时必须独立取得它的完整证明并按原顺序合并，不能从单一分区推出跨语言完整。不可仅凭后缀、清单数量或分析器未识别而跳过文件。
+   - `Unknown` 使整个证明不可用。校准不会绕过上下文文件授权。任何影响语义的上下文变化须退役旧代次或显式失效。旧 visit_candidates 不接受这种有排除项的证明。
+2. 调用 `h.plan_projection(&scope, marker, query, &cancel)`。仅接受 prepare_partition 或其合法重绑产生的证明。每次独立查询建立一个计划，绑定原会话、清单、分析器、操作标记和候选集。调用方将计划与原请求、精确查询、票据、相邻偏移和页大小一起保存。不能复用于不同查询。无证明或没有完整召回键时完整回退。
+3. 重复调用 `h.next_projected(&scope, &mut plan, &cancel, &mut visit)`。true 恰好消费一个文件，false 表示穷尽。URI 按清单 UTF-8 字节序，草稿同 URI 遮蔽、不同 URI 按序插入，包括新文件。重绑后语言必须重算草稿影响范围；如角色、依赖或配置发生不确定变化，丢弃分区并完整求解。回调仅借用一个保存载荷，或收到 Draft 后按现会话求解。出错或取消会废弃余项，旧计划不能继续。
+4. 语言按原声明顺序保留重载与多重集，提供匹配名、展示名、kind 和完整 UTF-16 范围。仅在原有顺序与 URI 顺序等价或可证明有序合并时采用。可在同一版本化载荷中先放长度定界的紧凑字段，跳过大语义体的反序列化。Core 仍校验并读取完整文件级字节，当前没有分片读。变更编码必须升级分析版本并重建。没有独立符号库。
+5. Provider 对页内剩余项计租约并在下一页先继续消费。宿主按已有路径和完整范围去重、维持原有批次顺序与过滤规则。只有穷尽全部必要分区、草稿、页内余项且最终复核成功后才知道精确总数。若界面要求第一页附精确总数，应等待查全或使用已有经证实的计数。不可将首批、文件数、候选数或单个分区完成当作全集。语义不确定仍保留 Partial。
+6. 每个计划在 Windows x64 预留每成员 16 字节的编号与排序空间，另有分区位图、单文件载荷和消费者租约。计划穷尽、丢弃或失败时归还。预算不足时走完整路径，不能截尾。完整的测试调用示例见 tests/support/verified_projection.rs，命令为 `cargo test --locked --offline --all-features --test persisted_facts verified_projection -- --show-output`。

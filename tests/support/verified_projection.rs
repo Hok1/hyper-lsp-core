@@ -719,7 +719,8 @@ fn mixed_authorized_inventory_requires_explicit_context_proof() {
 #[test]
 fn projection_order_survives_reverse_index_and_draft_mask() {
     let dir = CacheDir::new();
-    let rt = dir.open();
+    let pool = Arc::new(Budget::new(2_000_000));
+    let rt = Runtime::open_cached(SCOPE, ROOT, pool.clone(), &dir.0, DISK).unwrap();
     let id = key("source");
     fixture(&rt, &id);
     let c = Cancellation::default();
@@ -761,6 +762,17 @@ fn projection_order_survives_reverse_index_and_draft_mask() {
         })
         .unwrap()
     {}
+    let before = pool.in_use();
+    let pressure = pool.reserve(2_000_000 - before).unwrap();
+    assert!(
+        !h.next_projected(&p, &mut plan, &c, &mut |_, _| panic!())
+            .unwrap()
+    );
+    assert!(matches!(
+        h.plan_projection(&p, MARKER, q, &c),
+        Err(Error::BudgetExceeded)
+    ));
+    drop(pressure);
     let mut abandoned = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
     let stop = Cancellation::default();
     assert!(matches!(
@@ -774,6 +786,7 @@ fn projection_order_survives_reverse_index_and_draft_mask() {
         h.next_projected(&p, &mut abandoned, &c, &mut |_, _| panic!()),
         Err(Error::Stale)
     ));
+    assert_eq!(pool.in_use(), before);
     rt.revoke();
     assert!(
         h.next_projected(&p, &mut plan, &c, &mut |_, _| panic!())

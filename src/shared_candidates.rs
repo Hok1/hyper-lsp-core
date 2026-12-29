@@ -418,7 +418,11 @@ impl BoundFiles {
             self.current_store(scope, c, |store| scope.verify(store))
         };
         check()?;
-        let _scratch = self.session.rt.budget.reserve_spare(scope.saved.max_uri)?;
+        let _scratch = if pending.docs.is_empty() {
+            None
+        } else {
+            Some(self.session.rt.budget.reserve_spare(scope.saved.max_uri)?)
+        };
         let saved = pending
             .docs
             .last()

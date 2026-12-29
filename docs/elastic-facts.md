@@ -2,7 +2,7 @@
 
 Keep Runtime::install for existing providers with fixed scratch plus output limits. Its size also bounds the vector capacity and warm reads. A temporary external lease does not raise that ceiling. Reinstalling per file invalidates active views and other slots. Avoid doing so.
 
-Use Runtime::install_elastic for complete payloads with variable size. Keep the same Analysis only if the encoding and meaning are unchanged. The new path uses the existing index, scope and provider key. No H1, SQLite schema, CLI, disk or global budget changes.
+Use Runtime::install_elastic for complete payloads with variable size. Keep the same Analysis only if the encoding and meaning are unchanged. The new path uses the existing index, scope and provider key. No H1, SQLite schema, disk or global budget changes.
 
 ```rust
 runtime.install_elastic(analysis, move |uri, text, cancel, out| {

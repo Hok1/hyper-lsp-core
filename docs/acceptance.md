@@ -11,11 +11,11 @@
 |层级|验证内容|验收证据|
 |---|---|---|
 |Core|H1 正常、空、取消、过期、无权限、超预算、部分结果、未知能力；UTF-16、CRLF、分页一致性|带假宿主和假 Provider 的公共测试套件，其他仓可离线复用|
-|语言|同一源码经 Rust 库、CLI JSON、stdio 三条路径比较目标 URI 和范围；缓存冷、热、修改、重启|固定夹具与预期结果，报告错跳、漏查和降级|
+|语言|同一源码经 Rust SDK 和 Desktop 宿主比较目标 URI 和范围；缓存冷、热、修改、重启|固定夹具与预期结果，报告错跳、漏查和降级|
 |组合|Desktop→Java / Web / Rust；HTTP 双向；相同会话、不同会话、不同 Worktree 和历史 Diff|用户操作到目标行全过程、截图、错误和时序|
 |发布|打包后无网络启动，依赖许可证、校验和、版本、大小、内存、卸载恢复|平台、硬件、基线 SHA、各仓 SHA、锁文件、版本与原始采样|
 
-建议各 Rust 仓提供 cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace --locked 和 release 构建。独立语言仓追加 stdio 握手及停机、CLI 输出、离线能力、跨平台压缩包检查。嵌入式配置须单独构建，禁止 CLI 专属依赖意外进入 Desktop。按各平台实际支持矩阵执行。PR 跑快速测试，定时或发布前跑大型真实工程和性能回归；未执行的门禁标记未验证。
+建议各 Rust 仓提供 cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace --locked 和 release 构建。在 Windows x64 验证嵌入式 SDK、宿主与离线能力，确保 Cargo 包无独立二进制。PR 跑快速测试，定时或发布前跑大型真实工程和性能回归；未执行的门禁标记未验证。
 
 ## Windows 实际工程验收范围
 

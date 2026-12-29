@@ -513,13 +513,6 @@ impl BoundFiles {
         q: CandidateQuery<'_>,
         c: &Cancellation,
     ) -> Result<()> {
-        let check = || {
-            if c.cancelled() {
-                return Err(Error::Cancelled);
-            }
-            self.check(q.session)?;
-            self.current_store(scope, c, |store| scope.verify(store))
-        };
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -529,7 +522,8 @@ impl BoundFiles {
         {
             return Err(Error::Stale);
         }
-        check()
+        self.check(q.session)?;
+        self.current_store(scope, c, |store| scope.verify(store))
     }
     fn matched(
         &self,

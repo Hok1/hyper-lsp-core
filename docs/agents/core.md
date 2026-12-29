@@ -5,7 +5,7 @@
 ## 第一个交付
 
 1. 一个名为 hyper-lsp-core 的 MIT crate，导入路径 hyper_lsp_core。先做公开类型、最小 HostServices、LanguageProvider 和内存假宿主，避免先拆成多包。公开定义文件、坐标、快照、预算、分页、错误、候选和路由。
-2. 交付 examples/minimal_host、无语言依赖的假 Provider 和可重用的 conformance 测试入口。用 fixtures.json 逐项比对 definition、去重、错误、候选、取消与过期结果。返回相同样例的进程模式供 Desktop 校验。
+2. 交付 examples/minimal_host、无语言依赖的假 Provider 和可重用的 conformance 测试入口。用 fixtures.json 逐项比对 definition、去重、错误、候选、取消与过期结果。由 Desktop 使用同一组样例校验宿主接入。
 3. 把可编译 SHA、最小 Cargo 配置和实际签名分发给四个本期消费者。保持 API 变更日志。消费者无需等持久化实现就能接入。
 
 ## 随后实施
@@ -14,7 +14,7 @@
 - 索引层统一 SQLite 连接、单写事务、读快照、格式迁移、失效和淘汰。抽象 file、symbol、edge、route、provider 扩展记录。保存符号范围及限定名、关系来源、所属模块和签名。语言仓只能提交逻辑变更集。锁冲突或中断不得破坏旧快照。
 - Tree-sitter 公共封装提供解析预算、语法错误容忍、字节与 UTF-16 坐标转换。语法包由各语言选择，约束 ABI 兼容。逐文件释放树，热缓存按租约回收，禁止在根索引完成后持有全项目 AST。
 - 默认后台 1 个工作线程，前台请求可抢占。有限队列、分页背压、去重、取消、优先级和空闲回收。宿主已有 watcher 时禁用独立监听。独立程序用客户端事件或 Core 的本地适配，不能两条链路重复扫描。
-- 提供可选 stdio 和 CLI 适配；嵌入时避免带入多套线程池和运行时。由 Desktop 控制 UI、进程和全局上限。Core 不决定 Java 类型、前端路径或具体插件菜单。
+- 仅提供嵌入式 Rust SDK；嵌入时避免带入多套线程池和运行时。由 Desktop 控制 UI、进程和全局上限。Core 不决定 Java 类型、前端路径或具体插件菜单。
 
 ## 自测与交接
 

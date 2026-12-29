@@ -1,6 +1,6 @@
 # editor.v1
 
-Use hyper_lsp_core::editor::* in process. No H1 or CLI changes. Run cargo test --offline --locked -j1 --test editor. The same fixture covers legacy providers, Chinese, surrogate pairs, CRLF, overlap, stale overlays, foreign cursors and cancellation.
+Use hyper_lsp_core::editor::* in process. No H1 changes. Run cargo test --offline --locked -j1 --test editor. The same fixture covers legacy providers, Chinese, surrogate pairs, CRLF, overlap, stale overlays, foreign cursors and cancellation.
 
 Attach Editor::new(&handle, session_id, &generation, provider). Use Session::handle and keep the binding alive across pages. None means Unsupported. Implement EditorProvider::capabilities and query. Advertise major 1, provider, language, configuration, index_version, max_page and only implemented operations. Increase generation on every relevant host, scope, configuration or overlay change, including raw MemoryHost edits. Host checks scope, path epoch, selection and request sequence on delivery and before applying. Encode 64-bit integers as decimal strings crossing JS.
 

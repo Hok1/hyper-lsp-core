@@ -8,22 +8,6 @@
     "boundary": "soft_target_never_rejects_live_worktrees_or_removes_user_files"
   },
   {
-    "rule": "stdio-frame",
-    "scope": "protocol/incoming",
-    "unit": "8192 header bytes; 1 MiB queue estimate",
-    "basis": "framing safety and physical pressure, no body limit",
-    "effect": "malformed header fails; expensive frames wait for worker",
-    "boundary": "malformed_frames_cannot_reach_the_dispatcher"
-  },
-  {
-    "rule": "stdio-pages",
-    "scope": "standard location and symbol arrays",
-    "unit": "1..200 items per H1 page",
-    "basis": "H1 and approved 08:59",
-    "effect": "consume continuation to completion, no total ceiling",
-    "boundary": "tests/stdio_pages.rs"
-  },
-  {
     "rule": "managed-free",
     "scope": "host open_managed reserve",
     "unit": "3 GiB on D:",

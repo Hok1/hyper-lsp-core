@@ -546,8 +546,6 @@ impl Route {
         }) && other.next().is_none()
     }
 }
-#[cfg(feature = "cli")]
-pub mod cli;
 #[cfg(windows)]
 mod digest;
 pub mod editor;
@@ -556,7 +554,5 @@ pub mod hosted;
 pub mod index;
 #[cfg(feature = "parser")]
 pub mod parser;
-#[cfg(feature = "cli")]
-pub mod protocol;
 pub mod scheduler;
 pub mod shared;

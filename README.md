@@ -1,12 +1,12 @@
 # hyper-lsp-core
 
-Hyper LSP 的共享 Rust 库。MIT，0.1.4 [发布与校验](docs/release.md)。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询，CLI 使用同一组虚拟文件。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
+Hyper LSP 的共享 Rust 库。MIT，0.1.4 [发布与校验](docs/release.md)。[H1 草案](docs/contract.md)和[夹具](docs/fixtures.json)保持原样。当前可在内存中验证定义查询。真实语言解析、项目权限和跨语言聚合分别由语言仓与宿主提供。
 
 ## 会话失效与版本锁定
 
-共享会话解绑、撤权或绑定清单过期时，句柄可返回 `u64::MAX`。该值表示没有有效快照。即使刚创建的请求也带此值，H1 交付和 `editor.v1` 仍返回 `Stale`，协商后的 `hyper/routes` 返回 `-32801`。请丢弃旧页和游标，在重新获授权后用新句柄发起查询。同名会话不能恢复旧句柄。自定义宿主请勿把该值用作有效版本。
+共享会话解绑、撤权或绑定清单过期时，句柄可返回 `u64::MAX`。该值表示没有有效快照。即使刚创建的请求也带此值，H1 交付和 `editor.v1` 仍返回 `Stale`。请丢弃旧页和游标，在重新获授权后用新句柄发起查询。同名会话不能恢复旧句柄。自定义宿主请勿把该值用作有效版本。
 
-Java、Web、Rust 与宿主应在集成时统一锁定同一个 Core Git 提交，并在最终依赖树核对来源。此修复无需修改 H1 字段、Provider 签名、语言事实版本或清空缓存。Windows x64 可用 `cargo test --offline --locked --all-features -j1 --test editor --test h1 --test process retired_` 复测三个入口。
+Java、Web、Rust 与宿主应在集成时统一锁定同一个 Core Git 提交，并在最终依赖树核对来源。此修复无需修改 H1 字段、Provider 签名、语言事实版本或清空缓存。Windows x64 可用 `cargo test --offline --locked --all-features -j1 --test editor --test h1 retired_` 复测两个入口。
 
 ## 已保存文件的并行批写
 
@@ -22,28 +22,9 @@ Windows x64 启用 sqlite 后，可调用 `session.facts_batch_parallel(&views, 
 cargo fetch --locked
 cargo run --offline --locked --example minimal_host
 cargo build --release --offline --locked --no-default-features
-cargo run --offline --locked --features cli -- query --root file:///fixture/ --request docs/fixtures.json --json
-cargo run --offline --locked --features cli -- index --root file:///fixture/ --json
-cargo run --offline --locked --features cli -- --stdio
 ```
 
-示例返回 W1/S1 的第 7 版中 Api.java 的 run，UTF-16 区间为第 0 行 [21,24)。query 接受 H1 请求文件或包含 request 的整份夹具。index 只报告夹具清单。进程不会加载指定工程或运行工程代码。stdio 使用 Content-Length 帧，支持初始化、全文档同步、定义、取消和停机。didSave 等待宿主提供已确认内容。标准客户端只接收 exact 位置。
-
-### 标准 stdio 输入
-
-两个 stdio 入口共用字节流读取器。帧头保留 8 KiB 上限，只接受单个十进制 Content-Length。正文按实际收到的字节解析，必须恰好包含一个 JSON 值并消耗声明的全部字节，不按声明长度分配整块缓冲。正文不写临时文件。截断、重复长度、非法 JSON 或资源错误会终止连接，取消在途请求并释放会话。
-
-1 MiB 用于判断消息排队成本，不是正文大小上限。按实际字节、字符串外的数组和对象结构估算解码开销。Windows 在大消息解码期间检查物理内存、可提交内存和地址空间余量。该估算不是分配器硬上限，也不代表 Desktop 进程树内存。完整 JSON 值、已打开的文档及 Provider 的工作空间仍会占用内存。
-
-最多一份大消息排队等待工作线程取走，正在执行的消息单独计。普通取消消息不需要大消息许可。连续大帧触发背压或原有 16 项队列已满时，顺序字节流中排在后面的取消通知和断连可能延迟。用 `cargo test --offline --locked --features cli --test stdio_input` 验证。
-
-### 标准 LSP 多页响应
-
-标准 stdio 逐页读取 H1，单页仍为 1–200 项。无需客户端提供部分结果令牌。标准位置和符号数组仅返回 Exact 项，按原顺序合成一个带字节长度的响应。Hover 仍只返回唯一 Exact 项。实验扩展和嵌入式 H1 保持原有分页语义。
-
-适配器使用 64 KiB 编码缓冲。数组超过缓冲时仅暂存标准位置或符号 JSON，不暂存源文件、详情和请求正文。Windows 在宿主的可信用户临时目录独占新建文件，写入前设置受保护的空 DACL，关闭即删除。磁盘开销随编码结果增大。此缓冲不包括语言提取、单个 H1 页、单条记录、游标或客户端资源。请确保临时目录安全可写并有足够空间。
-
-发出帧头前遇到取消、版本失效、查询错误、循环游标或暂存失败会丢弃整份结果并返回错误。发帧后必须完成该帧，传输失败会中止连接。Provider 必须按稳定快照推进游标并响应取消。测试命令为 `cargo test --offline --locked --features cli --test stdio_pages`。
+Core 仅提供嵌入式 Rust SDK。使用 minimal_host 示例验证 H1 定义查询，宿主负责会话、授权与资源生命周期。
 
 ## 嵌入
 
@@ -62,7 +43,7 @@ hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", tag = "v0.1.4
 - [HostServices](src/host.rs) 由宿主按真实根、Worktree 和配置隔离。MemoryHost 只接受宿主提供的虚拟快照，根 URI 以 / 结尾，基础文档版本为 1。Edit 仅修改会话，版本后退或同版本不同内容拒绝整批。回滚用新版本提交旧文本。Saved 更新基础内容，Close 或 release 撤销覆盖。文件批次只推进一次 revision。订阅断开后需重新订阅并校准。with_dependencies 只接受宿主预先授权的只读快照。
 - [队列与合批](src/scheduler.rs)交给宿主单个工作线程驱动，优先当前跳转。被抢占任务需检查令牌并由宿主按需重排。监听源仅由宿主提供，300 ms 静默或 1 秒上限后刷新，溢出时重新校准。
 - 可选 sqlite 提供 [Index](src/index.rs)。为每个工作区分配独立应用数据目录。replace 原子替换整文件事实，空列表删除。读取通过 snapshot。独占启动时才可调用 recover，返回 true 需重建。未知版本拒绝打开。禁止传入源码目录。
-- 可选 parser 提供 [Tree-sitter 回调](src/parser.rs)。语言仓注入兼容语法，逐文件限制输入和解析时间，语法错误返回不完整标记。提取回调需自行控制耗时。cli 启用[进程适配](src/protocol.rs)。默认库不启动线程或加载 SQLite、语法包。
+- 可选 parser 提供 [Tree-sitter 回调](src/parser.rs)。语言仓注入兼容语法，逐文件限制输入和解析时间，语法错误返回不完整标记。提取回调需自行控制耗时。默认库不启动线程或加载 SQLite、语法包。
 - 其他仓可在独立的 W1 测试句柄上调用 [conformance::check_definition](src/conformance.rs)，校验共享 Java 夹具。其余语言可用 fixture_host 的宿主、collect 和自有预期集，不应声明 Java 能力。
 
 ## 宿主接入
@@ -74,8 +55,6 @@ hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", tag = "v0.1.4
 |符号|ReadSnapshot::symbols 提供分页召回。MemoryHost::workspace_symbols 会从当前会话结果中隐藏存在未保存更改的文件，语言仓合并覆盖后再判断是否完整。订阅事件和回收见 [host 测试](tests/host.rs)。|
 |调度|通过 Worker::new 显式创建单个工作线程，所有语言共享预算。任务响应 Cancellation，take_rescan 返回积压或抢占标记。HotCache::insert_with 先预留再构建，reclaim 清掉缓存持有的引用。Budget 的 in_use、peak、denials 只计租约。|
 |磁盘空间|Desktop 使用 `Runtime::open_managed(scope, root, budget, dir, min_free_bytes)`。末项为所在卷保留空间，按实际需要增长，无固定项目额度。宿主在后台调用 `index::trim_idle_caches(&registered, GLOBAL_BYTES)`，默认 1 GB 仅为闲置回收目标，返回剩余字节。仅传应用登记的专用缓存目录。|
-|标准客户端|可选 `cli` 的 [protocol::serve](src/protocol.rs) 按 describe 声明能力，映射七个标准操作。hover 使用 detail 纯文本，缺失时使用 name。实验性 hyper/candidates 需双端协商，serve_with_routes 可额外注入静态路由查询。结果由 Desktop 聚合。|
-|终端客户端|[cli::run_with_index](src/cli.rs) 接受已授权的根、已绑定句柄和宿主索引函数。Core 自带二进制只演示夹具，不解释实际工程。|
 
 ## 验证
 
@@ -84,7 +63,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --locked --offline --all-targets --all-features -- -D warnings
 cargo test --workspace --locked --offline --no-default-features
 cargo test --workspace --locked --offline --all-features
-cargo build --release --locked --offline --all-features --bins --examples
+cargo build --release --locked --offline --all-features --lib --examples
 cargo run --release --locked --offline --all-features --example measure
 cargo run --release --locked --offline --all-features --example pipeline
 ```

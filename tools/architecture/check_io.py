@@ -10,11 +10,9 @@ HERE = Path(__file__).resolve().parent
 IO = "clippy::disallowed_methods"
 DB = "clippy::disallowed_types"
 CORE = {
-    "src/cli.rs": [IO],
     "src/host.rs": [IO],
     "src/index.rs": [IO, DB],
     "src/index/store.rs": [IO, DB],
-    "src/protocol/page_buffer.rs": [IO],
 }
 
 def diagnostics(root, flags):

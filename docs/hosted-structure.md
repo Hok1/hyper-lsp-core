@@ -4,13 +4,13 @@
 
 最小反例为同一个 Brand 的 deleteBrand(Long) 和 deleteBrand(List<Long>)。仅有两个同名选区无法推出结束大括号、参数类型或两个方法之间的空行属于谁。两份不同文档还可能在相同选区各声明一个同名方法，不能据此构造 override。若把 Item.range 换成整段，旧的定义跳转就会选中方法体。若给 Item 增加字段，既有 Rust 字面量即使字段类型是 Option 也无法编译。
 
-因此只新增嵌入式可选接口，复用 H1 的 Document、Range、Status、Confidence 和取消令牌。旧 LanguageProvider、Item、Page、JSON、stdio 与 CLI 保持原样。不增加 Operation 变体。没有扩展时保持旧列表，禁用依赖完整范围及语义关系的功能。先验证 Core 默认回退，再由各语言基于同一提交实现各自可证明的能力，最后 Desktop 按能力切换，旧入口保留作回滚。
+因此只新增嵌入式可选接口，复用 H1 的 Document、Range、Status、Confidence 和取消令牌。旧 LanguageProvider、Item、Page、JSON 保持原样。不增加 Operation 变体。没有扩展时保持旧列表，禁用依赖完整范围及语义关系的功能。先验证 Core 默认回退，再由各语言基于同一提交实现各自可证明的能力，最后 Desktop 按能力切换，旧入口保留作回滚。
 
 ## 交付回执
 
 **统一代码 SHA** 为 `ac5c76afda7f66d0abe32e25f8e9d35a874f4aac`，本地 main。未推送，不能从远端 git rev 获取。协调方可从本地 Core 仓对这个 SHA 做 git archive，向所有语言和 Desktop 提供同一只读源码目录，在各自验证工程集中覆盖依赖来源。检查最终依赖图只有一份 Core，避免将旧 rev 的 Handle 与新路径的 Hosted 混用。现有共同依赖配置未被本轮修改。无新增 feature 或第三方依赖。
 
-[实际类型与签名](../src/hosted.rs) · [可运行的 Provider 和调用端样例](../tests/hosted.rs)。代码 SHA 包含源文件、测试和最小反例，本回执在后续文档提交。此扩展只在进程内使用，没有新增 H1 JSON、标准 LSP 或 CLI 操作。
+[实际类型与签名](../src/hosted.rs) · [可运行的 Provider 和调用端样例](../tests/hosted.rs)。代码 SHA 包含源文件、测试和最小反例，本回执在后续文档提交。此扩展只在进程内使用，没有新增 H1 JSON 操作。
 
 ### 语言侧
 

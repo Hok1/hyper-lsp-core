@@ -14,13 +14,14 @@ fn digest(text: &str) -> [u8; 32] {
 }
 struct Inventory {
     n: usize,
+    stamps: [[u8; 32]; 2],
     epoch: AtomicUsize,
     reads: AtomicUsize,
     visits: AtomicUsize,
     deny: AtomicBool,
 }
 impl Inventory {
-    fn text(&self, u: &str) -> Result<&'static str> {
+    fn slot(&self, u: &str) -> Result<usize> {
         let i = u
             .strip_prefix(ROOT)
             .and_then(|s| s.parse::<usize>().ok())
@@ -28,7 +29,10 @@ impl Inventory {
         if self.deny.load(Ordering::Acquire) || i >= self.n + TAIL {
             return Err(Error::Denied);
         }
-        Ok(if i < self.n { NOISE } else { TEXT })
+        Ok(usize::from(i >= self.n))
+    }
+    fn text(&self, u: &str) -> Result<&'static str> {
+        Ok([NOISE, TEXT][self.slot(u)?])
     }
 }
 impl WorkspaceFiles for Inventory {
@@ -51,7 +55,7 @@ impl WorkspaceFiles for Inventory {
         Ok(self.text(u)?.into())
     }
     fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
-        Ok(Some(digest(self.text(u)?)))
+        Ok(Some(self.stamps[self.slot(u)?]))
     }
 }
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Eq)]
@@ -95,95 +99,315 @@ fn bind(s: &Arc<Session>, f: &Arc<Inventory>) -> BoundFiles {
         files: f.clone(),
     }
 }
+
+// Prototype only. This callback requires explicit, current read entitlement in
+// addition to a trusted digest. The fixture Inventory enforces both together.
 fn consume(h: &BoundFiles, p: &CandidateScope, u: &str, c: &Cancellation) -> Result<Vec<Row>> {
-    let snap = h.read_cached_facts("s", &p.analysis, u, c)?;
-    let f = snap.facts.ok_or(Error::Unavailable)?;
-    serde_json::from_slice(f.as_slice()).map_err(|_| Error::Invalid)
+    h.check("s")?;
+    let rt = &h.session.rt;
+    rt.host.check(u)?;
+    if rt.host.has_overlay("s", u) {
+        return Ok(rows(&h.read("s", u)?.text));
+    }
+    let stamp = h.files.confirmed_digest(u)?.ok_or(Error::Unavailable)?;
+    h.check("s")?;
+    let (payload, _lease) = {
+        let mut state = rt.state.lock().unwrap();
+        h.validate(&state, c)?;
+        if state.analyzers[&p.analysis.provider]
+            .writes
+            .load(Ordering::Relaxed)
+            != p.generation
+        {
+            return Err(Error::Stale);
+        }
+        let store = state.store.as_mut().ok_or(Error::Stale)?;
+        p.verify(store)?;
+        store
+            .probe(&rt.budget, &p.analysis, u, &stamp)?
+            .ok_or(Error::Unavailable)?
+    };
+    h.check("s")?;
+    let _scratch = h.reserve(payload.len() * 4)?;
+    serde_json::from_slice(&payload).map_err(|_| Error::Invalid)
+}
+struct Ready(CandidateScope);
+fn ready(h: &BoundFiles, id: &Analysis, c: &Cancellation) -> Result<Ready> {
+    let p = h.calibrate("s", id, c)?.ok_or(Error::Unavailable)?;
+    if !p.saved.clean || !p.saved.unconditional.is_empty() {
+        return Err(Error::Unavailable);
+    }
+    let mut markers = 0;
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision,
+        analysis: id,
+        proven_keys: Some(&["sealed".into()]),
+    };
+    if !h.select(&p, q, c, &mut |_| {
+        markers += 1;
+        Ok(())
+    })? || markers
+        != p.saved
+            .segments
+            .values()
+            .map(|(bits, _)| bits.count_ones() as usize)
+            .sum::<usize>()
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(Ready(p))
+}
+type Hit = (String, Range, String, String);
+struct Cursor<'a> {
+    p: &'a Ready,
+    term: String,
+    ticket: u64,
+    offset: usize,
+    last: Hit,
+}
+struct Page<'a> {
+    rows: Vec<Hit>,
+    next: Option<Cursor<'a>>,
+    total: usize,
+    _lease: Lease,
+}
+fn page<'a>(
+    h: &BoundFiles,
+    p: &'a Ready,
+    term: &str,
+    ticket: u64,
+    offset: usize,
+    after: Option<&Cursor<'_>>,
+    c: &Cancellation,
+) -> Result<Page<'a>> {
+    if c.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if after.map_or(offset != 0, |a| {
+        !std::ptr::eq(a.p, p) || a.term != term || a.offset != offset || a.ticket != ticket
+    }) {
+        return Err(Error::Stale);
+    }
+    let lower = term.to_lowercase();
+    let ch = lower.chars().next().ok_or(Error::Invalid)?;
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision,
+        analysis: &p.0.analysis,
+        proven_keys: Some(&[format!("s:{ch}")]),
+    };
+    const SIZE: usize = 150;
+    let _lease = h.reserve((SIZE + 2) * (std::mem::size_of::<Hit>() + 128) + term.len())?;
+    let mut heap = std::collections::BinaryHeap::with_capacity(SIZE + 1);
+    let mut total = 0;
+    if !h.select(&p.0, q, c, &mut |u| {
+        for r in consume(h, &p.0, u, c)? {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !r.matched.to_lowercase().contains(&lower) {
+                continue;
+            }
+            total += 1;
+            let hit = (u.to_string(), r.range, r.display, r.kind);
+            if after.is_none_or(|a| hit > a.last) {
+                heap.push(hit);
+                if heap.len() > SIZE {
+                    heap.pop();
+                }
+            }
+        }
+        Ok(())
+    })? {
+        return Err(Error::Unavailable);
+    }
+    let rows = heap.into_sorted_vec();
+    let offset = offset + rows.len();
+    let next = (offset < total).then(|| Cursor {
+        p,
+        term: term.into(),
+        ticket,
+        offset,
+        last: rows.last().unwrap().clone(),
+    });
+    Ok(Page {
+        rows,
+        next,
+        total,
+        _lease,
+    })
 }
 #[test]
 fn ready_reads_persisted_rows_without_source() {
-    let dir = std::env::temp_dir().join(format!(
-        "scope-symbols-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    {
-        let budget = Arc::new(Budget::new(100_000_000));
-        let rt =
-            Runtime::open_managed("test/tree/grant", ROOT, budget.clone(), &dir, 3 << 30).unwrap();
-        let id = Analysis {
-            provider: "fixture".into(),
-            config: "symbols".into(),
-            version: 1,
-        };
-        rt.install_elastic(id.clone(), |_, text, _, w| {
-            let r = rows(text);
-            let mut keys = vec!["sealed".to_string()];
-            for item in &r {
-                for ch in item.matched.to_lowercase().chars() {
-                    keys.push(format!("s:{ch}"));
+    for n in [100, 10000] {
+        let dir = std::env::temp_dir().join(format!(
+            "scope-symbols-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let budget = Arc::new(Budget::new(100_000_000));
+            let rt = Runtime::open_managed("test/tree/grant", ROOT, budget.clone(), &dir, 3 << 30)
+                .unwrap();
+            let id = Analysis {
+                provider: "fixture".into(),
+                config: "symbols".into(),
+                version: 1,
+            };
+            rt.install_elastic(id.clone(), |_, text, _, w| {
+                let r = rows(text);
+                let mut keys = vec!["sealed".to_string()];
+                for item in &r {
+                    for ch in item.matched.to_lowercase().chars() {
+                        keys.push(format!("s:{ch}"));
+                    }
+                }
+                w.candidate_keys(&keys)?;
+                w.append(&serde_json::to_vec(&r).unwrap())
+            })
+            .unwrap();
+            let s = rt.session("s").unwrap();
+            let c = Cancellation::default();
+
+            let files = Arc::new(Inventory {
+                n,
+                stamps: [digest(NOISE), digest(TEXT)],
+                epoch: 1.into(),
+                reads: 0.into(),
+                visits: 0.into(),
+                deny: false.into(),
+            });
+            for start in (0..n + TAIL).step_by(32) {
+                let batch = (start..(start + 32).min(n + TAIL))
+                    .map(path)
+                    .collect::<Vec<_>>();
+                rt.apply(
+                    &batch
+                        .iter()
+                        .map(|u| Change::Saved {
+                            uri: u.clone(),
+                            text: files.text(u).unwrap().into(),
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+                s.facts_batch(
+                    &batch
+                        .iter()
+                        .map(|u| s.view(&id, u).unwrap())
+                        .collect::<Vec<_>>(),
+                    &c,
+                )
+                .unwrap();
+                rt.release_saved(
+                    &s,
+                    s.revision(),
+                    &batch.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &c,
+                )
+                .unwrap();
+            }
+            let h = bind(&s, &files);
+
+            let t = std::time::Instant::now();
+            let p = ready(&h, &id, &c).unwrap();
+            let calibration = t.elapsed();
+            let before = rt.cache_stats().unwrap().hits;
+            let mut times = vec![];
+            let mut cursor = None;
+            let mut seen = 0;
+            loop {
+                let t = std::time::Instant::now();
+                let w = page(&h, &p, "äB", 7, seen, cursor.as_ref(), &c).unwrap();
+                times.push(t.elapsed());
+                assert_eq!(w.total, TAIL * 2);
+                for (uri, range, display, kind) in w.rows {
+                    let line = (seen % 2) as u32;
+                    assert_eq!(uri, path(n + seen / 2));
+                    assert_eq!(
+                        range,
+                        Range {
+                            start: Position { line, character: 2 },
+                            end: Position { line, character: 5 }
+                        }
+                    );
+                    assert_eq!(display, format!("Äbc({line})"));
+                    assert_eq!(kind, "method");
+                    seen += 1;
+                }
+                cursor = w.next;
+                if cursor.is_none() {
+                    break;
                 }
             }
-            w.candidate_keys(&keys)?;
-            w.append(&serde_json::to_vec(&r).unwrap())
-        })
-        .unwrap();
-        let s = rt.session("s").unwrap();
-        let c = Cancellation::default();
-        let n = 100;
-        let files = Arc::new(Inventory {
-            n,
-            epoch: 1.into(),
-            reads: 0.into(),
-            visits: 0.into(),
-            deny: false.into(),
-        });
-        for start in (0..n + TAIL).step_by(32) {
-            let batch = (start..(start + 32).min(n + TAIL))
-                .map(path)
-                .collect::<Vec<_>>();
-            rt.apply(
-                &batch
-                    .iter()
-                    .map(|u| Change::Saved {
-                        uri: u.clone(),
-                        text: files.text(u).unwrap().into(),
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            assert_eq!(seen, 456);
+            assert_eq!(times.len(), 4);
+            let stats = rt.cache_stats().unwrap();
+            assert_eq!(stats.hits - before, 4 * TAIL as u64);
+            println!(
+                "SNAP noise={n} calibration={calibration:?} pages={times:?} hit={} reads={} db={} peak={}",
+                stats.hits - before,
+                files.reads.load(Ordering::Relaxed),
+                stats.database_bytes,
+                budget.peak()
+            );
+            let first = page(&h, &p, "Ä", 8, 0, None, &c).unwrap();
+            assert_eq!(first.total, 456);
+            let token = first.next.as_ref();
+            for (term, ticket, offset) in [("Ä", 8, 300), ("Ä", 7, 150), ("ä", 8, 150)] {
+                assert!(matches!(
+                    page(&h, &p, term, ticket, offset, token, &c),
+                    Err(Error::Stale)
+                ));
+            }
+            assert_eq!(page(&h, &p, "äX", 9, 0, None, &c).unwrap().total, 0);
+            let stop = Cancellation::default();
+            stop.cancel();
+            assert!(matches!(
+                page(&h, &p, "Ä", 8, 150, token, &stop),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(files.visits.load(Ordering::Relaxed), n + TAIL);
+            assert_eq!(files.reads.load(Ordering::Relaxed), 0);
+            let edit = |uri: String, text: &str| Change::Edit {
+                session: "s".into(),
+                document: Document { uri, version: 2 },
+                text: text.into(),
+            };
+            rt.apply(&[
+                edit(path(n), "removed"),
+                edit(path(0), "Äbc"),
+                edit(format!("{ROOT}draft"), "Äbc"),
+            ])
             .unwrap();
-            s.facts_batch(
-                &batch
-                    .iter()
-                    .map(|u| s.view(&id, u).unwrap())
-                    .collect::<Vec<_>>(),
-                &c,
-            )
-            .unwrap();
-            rt.release_saved(
-                &s,
-                s.revision(),
-                &batch.iter().map(String::as_str).collect::<Vec<_>>(),
-                &c,
-            )
-            .unwrap();
+            let next = bind(&s, &files);
+            let reb = Ready(next.rebind("s", &p.0, &c).unwrap().unwrap());
+            assert!(matches!(
+                page(&next, &reb, "Ä", 8, 150, token, &c),
+                Err(Error::Stale)
+            ));
+            let draft = page(&next, &reb, "ä", 10, 0, None, &c).unwrap();
+            assert_eq!(draft.total, 456);
+            assert_eq!(draft.rows[0].0, path(0));
+            assert_eq!(draft.rows[1].0, path(n + 1));
+            files.deny.store(true, Ordering::Release);
+            assert!(matches!(
+                page(&next, &reb, "Ä", 11, 0, None, &c),
+                Err(Error::Denied)
+            ));
+            files.epoch.store(0, Ordering::Release);
+            assert!(matches!(
+                page(&next, &reb, "Ä", 11, 0, None, &c),
+                Err(Error::Stale)
+            ));
+            rt.revoke();
+            assert!(page(&next, &reb, "Ä", 11, 0, None, &c).is_err());
         }
-        let h = bind(&s, &files);
-        let p = h.calibrate("s", &id, &c).unwrap().unwrap();
-        assert_eq!(consume(&h, &p, &path(n), &c).unwrap(), rows(TEXT));
-        assert_eq!(
-            files.reads.load(Ordering::Relaxed),
-            0,
-            "ready projection unexpectedly read source"
-        );
-        let _doc = Document {
-            uri: path(n),
-            version: 2,
-        };
+        std::fs::remove_dir_all(dir).unwrap();
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }

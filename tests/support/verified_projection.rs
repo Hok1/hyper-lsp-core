@@ -541,3 +541,94 @@ fn unmarked_and_legacy_rows_require_rebuild_then_reopen_without_extraction() {
         }
     }
 }
+
+fn three_files() -> Arc<Inventory> {
+    let mut files = Inventory::new(0);
+    Arc::get_mut(&mut files).unwrap().total = 3;
+    files
+}
+fn fixture(rt: &Runtime, id: &Analysis) {
+    rt.install_elastic(id.clone(), |_, _, _, w| {
+        w.candidate_keys(&[MARKER.into()])?;
+        w.append(b"payload")
+    })
+    .unwrap();
+}
+#[test]
+fn mixed_authorized_inventory_requires_explicit_context_proof() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("source");
+    let other = key("mapper");
+    fixture(&rt, &id);
+    fixture(&rt, &other);
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    // 0 source, 1 separate mapper, 2 project configuration without symbols.
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts_batch(
+        &[
+            s.view(&id, &path(0)).unwrap(),
+            s.view(&other, &path(1)).unwrap(),
+        ],
+        &c,
+    )
+    .unwrap();
+    let h = s.handle_with_files(files.clone());
+    assert!(
+        h.prepare_projection("s", &id, MARKER, &c)
+            .unwrap()
+            .is_none()
+    );
+    let p = h
+        .prepare_projection("s", &id, MARKER, &c)
+        .unwrap()
+        .expect("validated context must not require fake source symbols");
+    drop(p);
+}
+#[test]
+fn projection_order_survives_reverse_index_and_draft_mask() {
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("source");
+    fixture(&rt, &id);
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    for i in (0..3).rev() {
+        s.facts(&s.view(&id, &path(i)).unwrap(), &c).unwrap();
+    }
+    let p = s
+        .handle_with_files(files.clone())
+        .prepare_projection("s", &id, MARKER, &c)
+        .unwrap()
+        .unwrap();
+    rt.apply(&[Change::Edit {
+        session: "s".into(),
+        document: Document {
+            uri: path(1),
+            version: 2,
+        },
+        text: "draft".into(),
+    }])
+    .unwrap();
+    let h = s.handle_with_files(files);
+    let p = h.rebind_candidates("s", &p, &c).unwrap().unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&[MARKER.into()]),
+    };
+    let mut got = vec![];
+    h.visit_projected(&p, MARKER, q, &c, &mut |u, v| {
+        got.push((u.to_owned(), matches!(v, Projected::Draft)));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, [(path(0), false), (path(1), true), (path(2), false)]);
+}

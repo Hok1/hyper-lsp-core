@@ -12,6 +12,20 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+#[cfg(all(windows, feature = "sqlite"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchStage {
+    Prepare,
+    DiskAdmission,
+    SqliteWrite,
+}
+#[cfg(all(windows, feature = "sqlite"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchFailure {
+    pub stage: BatchStage,
+    pub error: Error,
+}
+
 /// Identity of one registered file extractor. Config includes all inputs
 /// affecting interpretation, including target or feature selections.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -636,6 +650,20 @@ impl Session {
     #[cfg(all(windows, feature = "sqlite"))]
     pub fn facts_batch(&self, views: &[View], cancel: &Cancellation) -> Result<Vec<Arc<Facts>>> {
         self.facts_batch_parallel(views, cancel, 1)
+    }
+
+    #[cfg(all(windows, feature = "sqlite"))]
+    pub fn facts_batch_diagnosed(
+        &self,
+        views: &[View],
+        cancel: &Cancellation,
+        workers: usize,
+    ) -> std::result::Result<Vec<Arc<Facts>>, BatchFailure> {
+        self.facts_batch_parallel(views, cancel, workers)
+            .map_err(|error| BatchFailure {
+                stage: BatchStage::Prepare,
+                error,
+            })
     }
 
     /// Prepare saved views with at most workers lanes including the calling thread.

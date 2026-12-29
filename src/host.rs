@@ -89,7 +89,16 @@ pub struct Lease {
     budget: Arc<std::sync::atomic::AtomicUsize>,
     bytes: usize,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionFailure {
+    Busy,
+    ExceedsCapacity,
+}
 impl Budget {
+    pub fn admit(&self, bytes: usize) -> std::result::Result<Lease, AdmissionFailure> {
+        self.reserve(bytes).map_err(|_| AdmissionFailure::Busy)
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }

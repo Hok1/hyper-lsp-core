@@ -318,6 +318,23 @@ fn disk_pressure_keeps_live_facts_and_bounds_cache_leases() {
     rt.apply(&[save(X, "one file")]).unwrap();
     let s = rt.session("a").unwrap();
     let v = s.view(&p, X).unwrap();
+    let run = || s.facts_batch_diagnosed(std::slice::from_ref(&v), &Cancellation::default(), 1);
+    let foreground = budget.reserve(250000).unwrap();
+    assert!(matches!(
+        run(),
+        Err(BatchFailure {
+            stage: BatchStage::Prepare,
+            error: Error::BudgetExceeded
+        })
+    ));
+    drop(foreground);
+    assert!(matches!(
+        run(),
+        Err(BatchFailure {
+            stage: BatchStage::SqliteWrite,
+            error: Error::BudgetExceeded
+        })
+    ));
     let f = s.facts(&v, &Cancellation::default()).unwrap();
     assert_eq!(f.as_slice().len(), 210000);
     let stats = rt.cache_stats().unwrap();

@@ -674,6 +674,21 @@ fn mixed_authorized_inventory_requires_explicit_context_proof() {
         analysis: &id,
         proven_keys: Some(&[MARKER.into()]),
     };
+    // A mapper may be context here but a necessary input for another operation.
+    let refs = CandidateQuery {
+        proven_keys: Some(&["references".into()]),
+        ..q
+    };
+    let mut visited = Vec::new();
+    assert!(
+        !h.visit_candidates(&p, refs, &c, &mut |u| {
+            visited.push(u.to_owned());
+            Ok(())
+        })
+        .unwrap(),
+        "unmarked consumer must not inherit partition exclusions"
+    );
+    assert!(visited.is_empty());
     let mut plan = h.plan_projection(&p, MARKER, q, &c).unwrap().unwrap();
     assert!(
         h.next_projected(&p, &mut plan, &c, &mut |u, _| {

@@ -205,6 +205,21 @@ pub trait HostServices: Send + Sync {
     ) -> Result<Option<crate::shared::CandidateScope>> {
         Ok(None)
     }
+    /// Match normalized substrings (union in proven_keys) against complete
+    /// names in a verified section. Reserve marker names/v1/<id> without
+    /// colons and emit marker:name for every folded declaration name. Change
+    /// Analysis when adopting the scheme. Verify each hit in next_section,
+    /// including all drafts and overloads. None requires full resolution.
+    #[cfg(all(windows, feature = "sqlite"))]
+    fn plan_names(
+        &self,
+        _scope: &crate::shared::CandidateScope,
+        _marker: &str,
+        _query: crate::shared::CandidateQuery<'_>,
+        _c: &Cancellation,
+    ) -> Result<Option<crate::shared::ProjectionPlan>> {
+        Ok(None)
+    }
     /// Freeze URI order for one query. None requires full resolution.
     #[cfg(all(windows, feature = "sqlite"))]
     fn plan_projection(

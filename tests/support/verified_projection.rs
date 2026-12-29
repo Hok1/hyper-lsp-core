@@ -1040,3 +1040,74 @@ fn legacy_missing_corrupt_and_replaced_sections_cannot_assert_coverage() {
         );
     }
 }
+
+#[test]
+fn whole_names_select_only_matching_sections_in_uri_order() {
+    const M: &str = "names/v1/fixture";
+    let dir = CacheDir::new();
+    let rt = dir.open();
+    let id = key("names");
+    rt.install_elastic(id.clone(), |u, _, _, w| {
+        let mut keys = vec![M.into(), "usage:äbc".into(), format!("{M}:other")];
+        if u != path(1) {
+            keys.push(format!("{M}:前äbc後"));
+            keys.push(format!("{M}:äbc"));
+        }
+        w.candidate_keys(&keys)?;
+        w.candidate_section(M, u.as_bytes())?;
+        w.append(b"unit")
+    })
+    .unwrap();
+    let c = Cancellation::default();
+    let s = rt.session("s").unwrap();
+    let files = three_files();
+    rt.apply(&(0..3).map(|i| save(&path(i), TEXT)).collect::<Vec<_>>())
+        .unwrap();
+    s.facts_batch(
+        &(0..3)
+            .rev()
+            .map(|i| s.view(&id, &path(i)).unwrap())
+            .collect::<Vec<_>>(),
+        &c,
+    )
+    .unwrap();
+    let h = s.handle_with_files(files.clone());
+    let p = h
+        .prepare_section("s", &id, M, &c, &mut |_, _| Ok(ProjectionRole::Member))
+        .unwrap()
+        .unwrap();
+    let q = CandidateQuery {
+        session: "s",
+        revision: h.revision(),
+        analysis: &id,
+        proven_keys: Some(&["äb".into()]),
+    };
+    let mut plan = h.plan_names(&p, M, q, &c).unwrap().expect("complete names");
+    let mut hits = Vec::new();
+    while h
+        .next_section(&p, &mut plan, &c, &mut |u, b| {
+            assert!(matches!(b,Projected::Saved(v) if v==u.as_bytes()));
+            hits.push(u.to_owned());
+            Ok(())
+        })
+        .unwrap()
+    {}
+    assert_eq!(hits, [path(0), path(2)]);
+    assert_eq!(files.reads.load(Ordering::Acquire), 0);
+    assert!(
+        h.plan_names(
+            &p,
+            M,
+            CandidateQuery {
+                proven_keys: None,
+                ..q
+            },
+            &c
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(h.plan_names(&p, MARKER, q, &c).unwrap().is_none());
+    c.cancel();
+    assert!(matches!(h.plan_names(&p, M, q, &c), Err(Error::Cancelled)));
+}
